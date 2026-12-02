@@ -6,6 +6,11 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.utils import is_hip
+
+# 64-wide wavefronts on ROCm: 16 warps already fill the 1024-thread block limit.
+_MAX_WARPS = 16 if is_hip() else 32
+
 
 # x * rsqrt(mean(x^2) + eps) * weight, the order F.rms_norm rounds in.
 @triton.jit
@@ -108,7 +113,9 @@ def ergo_norm_residual_norm(
         eps=eps,
         hidden_dim=hidden_dim,
         BLOCK_SIZE=triton.next_power_of_2(hidden_dim),
-        num_warps=max(min(triton.next_power_of_2(triton.cdiv(hidden_dim, 256)), 32), 4),
+        num_warps=max(
+            min(triton.next_power_of_2(triton.cdiv(hidden_dim, 256)), _MAX_WARPS), 4
+        ),
     )
     return residual_output, next_input
 
@@ -210,6 +217,8 @@ def ergo_moe_out_norm_residual_norm(
         eps=eps,
         hidden_dim=hidden_dim,
         BLOCK_SIZE=triton.next_power_of_2(hidden_dim),
-        num_warps=max(min(triton.next_power_of_2(triton.cdiv(hidden_dim, 256)), 32), 4),
+        num_warps=max(
+            min(triton.next_power_of_2(triton.cdiv(hidden_dim, 256)), _MAX_WARPS), 4
+        ),
     )
     return residual_output, next_input

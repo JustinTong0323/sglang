@@ -1081,6 +1081,35 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             if getattr(layer, "w2_weight_bias", None) is not None:
                 layer.w2_weight_bias.data = layer.w2_weight_bias.data.to(torch.float32)
 
+            if not layer.moe_runner_config.is_gated:
+                # Gate-only W1 has no gate/up halves: both GEMMs take AITER's
+                # non-gate/up A16W4 layout, as its CK-Tile ReLU2 stage 1 expects.
+                layer.w13_weight.data = shuffle_weight_a16w4(
+                    layer.w13_weight, 16, False
+                )
+                layer.w2_weight.data = shuffle_weight_a16w4(layer.w2_weight, 16, False)
+                layer.w13_weight.is_shuffled = True
+                layer.w2_weight.is_shuffled = True
+                layer.w13_weight_scale = torch.nn.Parameter(
+                    shuffle_scale_a16w4(
+                        layer.w13_weight_scale.view(
+                            -1, layer.w13_weight_scale.shape[-1]
+                        ),
+                        self.num_experts,
+                        False,
+                    ),
+                    requires_grad=False,
+                )
+                layer.w2_weight_scale = torch.nn.Parameter(
+                    shuffle_scale_a16w4(
+                        layer.w2_weight_scale.view(-1, layer.w2_weight_scale.shape[-1]),
+                        self.num_experts,
+                        False,
+                    ),
+                    requires_grad=False,
+                )
+                return
+
             e, n, k = layer.w13_weight.shape
             gate_up_interleaved = getattr(
                 layer.moe_runner_config, "gate_up_interleaved", True
@@ -1589,7 +1618,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             # checkpoint's "silu" has to be translated. K3's SiTU is the one
             # activation the kernel selects on its own -- leave it alone.
             aiter_config = moe_runner_config
-            if aiter_config.activation != "situ":
+            if not aiter_config.is_gated:
+                # AITER's stage 2 always sums a token's routes; _apply_aiter
+                # runs each route as its own top-1 row instead.
+                aiter_config = replace(
+                    aiter_config, no_combine=False, no_combine_rows=False
+                )
+            elif aiter_config.activation != "situ":
                 aiter_config = replace(aiter_config, activation="swiglu")
             self.runner = MoeRunner(moe_runner_backend, aiter_config)
         elif (
@@ -1930,6 +1965,25 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             x_padded = torch.nn.functional.pad(
                 x, (0, self.hidden_pad), mode="constant", value=0.0
             )
+        # Unweighted per-route rows (no_combine on non-gated experts): every
+        # (token, k) route runs as a top-1 row with weight 1, so AITER's stage 2
+        # leaves one row per route; routes to other ranks' experts stay zero.
+        route_rows = (
+            self.moe_runner_config.no_combine and not self.moe_runner_config.is_gated
+        )
+        if route_rows:
+            topk_output = dispatch_output.topk_output
+            num_tokens, top_k = topk_output.topk_ids.shape
+            route_ids = topk_output.topk_ids.reshape(-1, 1)
+            dispatch_output = dispatch_output._replace(
+                topk_output=topk_output._replace(
+                    topk_weights=torch.ones(
+                        route_ids.shape, dtype=torch.float32, device=x.device
+                    ),
+                    topk_ids=route_ids,
+                )
+            )
+            x_padded = x_padded.repeat_interleave(top_k, dim=0)
         fused_moe_kwargs = None
         if getattr(layer, "situ_gate_up_interleaved", False):
             from aiter.ops.flydsl.moe_common import GateMode
@@ -1961,9 +2015,15 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 )
             ),
         )
-        return self.runner.run(
+        combine_input = self.runner.run(
             dispatch_output._replace(hidden_states=x_padded), quant_info
         )
+        if route_rows:
+            rows = combine_input.hidden_states
+            return combine_input._replace(
+                hidden_states=rows.view(num_tokens, top_k, rows.shape[-1])
+            )
+        return combine_input
 
 
 class Mxfp4OnlineMoEMethod(Mxfp4MoEMethod):

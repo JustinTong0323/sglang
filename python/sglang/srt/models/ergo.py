@@ -1001,12 +1001,13 @@ class ErgoMoEFeedForward(nn.Module):
         num_local_experts = num_experts // get_parallel().moe_ep_size
         self.first_local_expert_id = get_parallel().moe_ep_rank * num_local_experts
         self.end_local_expert_id = self.first_local_expert_id + num_local_experts
-        # flashinfer_mxfp4 keeps the dispatcher's global expert ids (its kernel
-        # takes the local offset); the route finalizer indexes local experts.
+        # flashinfer_mxfp4 and aiter keep the dispatcher's global expert ids (the
+        # kernel takes the local offset or a 0/1 expert mask); the route
+        # finalizer indexes local experts.
         self.global_topk_ids = (
             get_moe_runner_backend().is_flashinfer_mxfp4()
-            and get_parallel().moe_ep_size > 1
-        )
+            or get_moe_runner_backend().is_aiter()
+        ) and get_parallel().moe_ep_size > 1
 
         # The trainer routes in fp32 with bf16-rounded router weights. Held in
         # bf16 (lossless for bf16-rounded values): bf16 x bf16 products are exact

@@ -115,6 +115,9 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
     prims_ts_experts = quantization == "mxfp8" or (
         quantization == "mxfp4" and checkpoint_quantization == "mxfp4"
     )
+    # ROCm runs MXFP4 experts on AITER's gate-only ReLU2 MoE under all-reduce EP
+    # (no DeepEP v2 there).
+    on_hip = get_platform().is_hip
     # The a2a backend the expert-parallel rules below settle on: an implicit
     # "none" becomes DeepEP v2.
     effective_a2a_backend = (
@@ -122,11 +125,14 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
         if cfg.ep_size > 1
         and cfg.moe_a2a_backend == "none"
         and not cfg._moe_a2a_backend_explicitly_set
+        and not on_hip
         else cfg.moe_a2a_backend
     )
     if cfg.moe_runner_backend == "auto":
         overrides["moe_runner_backend"] = (
-            "flashinfer_prims_ts"
+            "aiter"
+            if on_hip
+            else "flashinfer_prims_ts"
             if prims_ts_experts
             and cfg.ep_size > 1
             # DeepEP v2 runs deep_gemm only; MegaMoE runs the experts itself and
@@ -138,8 +144,22 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
             else "deep_gemm"
         )
     # DeepGEMM's packed-FP4 GEMM exists for Blackwell only.
-    if quantization == "mxfp4" and not get_platform().is_sm100:
-        raise ValueError("Ergo with --quantization mxfp4 requires a Blackwell GPU.")
+    if quantization == "mxfp4" and not (get_platform().is_sm100 or on_hip):
+        raise ValueError(
+            "Ergo with --quantization mxfp4 requires a Blackwell or ROCm GPU."
+        )
+    if on_hip:
+        runner = overrides.get("moe_runner_backend", cfg.moe_runner_backend)
+        if quantization != "mxfp4" or runner != "aiter":
+            raise ValueError(
+                "Ergo on ROCm requires MXFP4 experts on --moe-runner-backend "
+                f"aiter; got quantization={quantization!r}, runner={runner!r}."
+            )
+        if cfg.ep_size > 1 and cfg.moe_a2a_backend != "none":
+            raise ValueError(
+                "Ergo on ROCm with --ep-size > 1 requires --moe-a2a-backend none "
+                f"(all-reduce EP); got {cfg.moe_a2a_backend!r}."
+            )
     if cfg.moe_a2a_backend == "megamoe":
         if not get_platform().is_sm100:
             raise ValueError(
@@ -152,7 +172,7 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
             )
     if cfg.ep_size > 1:
         if cfg.moe_a2a_backend == "none":
-            if not cfg._moe_a2a_backend_explicitly_set:
+            if not cfg._moe_a2a_backend_explicitly_set and not on_hip:
                 overrides["moe_a2a_backend"] = "deepep_v2"
         elif cfg.moe_a2a_backend not in ("deepep_v2", "megamoe"):
             # megamoe runs dispatch, experts, per-expert norm, and combine in one kernel.
