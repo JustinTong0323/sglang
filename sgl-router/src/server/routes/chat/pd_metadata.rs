@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use base64::prelude::{Engine as _, BASE64_STANDARD};
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde_json::Value;
 
 /// Metadata produced by both legs of a buffered request to both PD workers.
@@ -54,13 +54,16 @@ impl PrefillMetadata {
         let mut decode: Value = serde_json::from_slice(decode_body).ok()?;
         let mut changed = false;
         if self.input_logprobs {
-            const PATH: &str = "/meta_info/input_token_logprobs";
-            if let (Some(p), Some(d)) = (
-                prefill.pointer(PATH).and_then(Value::as_array),
-                decode.pointer_mut(PATH).and_then(Value::as_array_mut),
-            ) {
-                d.splice(0..0, p.iter().cloned());
-                changed = true;
+            match (&prefill, &mut decode) {
+                (Value::Array(p), Value::Array(d)) if p.len() == d.len() => {
+                    for (prefill, decode) in p.iter().zip(d) {
+                        changed |= merge_input_logprobs(prefill, decode);
+                    }
+                }
+                (Value::Object(_), Value::Object(_)) => {
+                    changed |= merge_input_logprobs(&prefill, &mut decode);
+                }
+                _ => {}
             }
         }
         if let Some(start) = self.routed_experts_start {
@@ -85,6 +88,18 @@ impl PrefillMetadata {
             None
         }
     }
+}
+
+fn merge_input_logprobs(prefill: &Value, decode: &mut Value) -> bool {
+    const PATH: &str = "/meta_info/input_token_logprobs";
+    if let (Some(p), Some(d)) = (
+        prefill.pointer(PATH).and_then(Value::as_array),
+        decode.pointer_mut(PATH).and_then(Value::as_array_mut),
+    ) {
+        d.splice(0..0, p.iter().cloned());
+        return true;
+    }
+    false
 }
 
 fn merge_experts(prefill: &Value, decode: &mut Value, start: i64, layout: Layout) -> Option<()> {
@@ -276,5 +291,29 @@ mod tests {
             );
             assert!(merge(-2, d).is_none());
         }
+    }
+
+    #[test]
+    fn merges_input_logprobs_for_parallel_fanout_arrays() {
+        let flags = PrefillMetadata {
+            input_logprobs: true,
+            ..Default::default()
+        };
+        let p = json!([
+            {"meta_info": {"input_token_logprobs": [[null, 1, null], [-0.5, 2, null]]}},
+            {"meta_info": {"input_token_logprobs": [[null, 1, null], [-0.5, 2, null]]}},
+        ]);
+        let d = json!([
+            {"meta_info": {"input_token_logprobs": []}},
+            {"meta_info": {"input_token_logprobs": []}},
+        ]);
+        let merged = flags
+            .merge(
+                &serde_json::to_vec(&p).unwrap(),
+                &serde_json::to_vec(&d).unwrap(),
+            )
+            .unwrap();
+        let merged: Value = serde_json::from_slice(&merged).unwrap();
+        assert_eq!(merged, p);
     }
 }

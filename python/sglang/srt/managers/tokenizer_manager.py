@@ -1206,6 +1206,67 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.sampling_params_class = SamplingParams
         self.signal_handler_class = SignalHandler
 
+    def _needs_kv_handshake(self, req: GenerateReqInput) -> bool:
+        if self.disaggregation_mode not in (
+            DisaggregationMode.PREFILL,
+            DisaggregationMode.DECODE,
+        ):
+            return False
+        transfer_backend = TransferBackend(get_disagg().disaggregation_transfer_backend)
+        if transfer_backend == TransferBackend.FAKE:
+            return False
+        return not lacks_decode_peer(
+            req,
+            disaggregation_mode=self.disaggregation_mode,
+            transfer_backend=transfer_backend,
+        )
+
+    def _validate_pd_parallel_sample_dp_pin(self, obj: GenerateReqInput) -> None:
+        if (
+            self.disaggregation_mode != DisaggregationMode.PREFILL
+            or obj.parallel_sample_num <= 1
+            or obj.bootstrap_room is None
+        ):
+            return
+        parallel = get_parallel()
+        if (
+            parallel.num_dp_ranks <= 1
+            or parallel.load_balance_method != "follow_bootstrap_room"
+            or envs.SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK.get()
+        ):
+            return
+        rooms = (
+            obj.bootstrap_room
+            if isinstance(obj.bootstrap_room, list)
+            else [obj.bootstrap_room]
+        )
+        for idx, room in enumerate(rooms):
+            if room is None:
+                continue
+            routed = (
+                obj.routed_dp_rank[idx]
+                if isinstance(obj.routed_dp_rank, list)
+                else obj.routed_dp_rank
+            )
+            prefill_dp = (
+                obj.disagg_prefill_dp_rank[idx]
+                if isinstance(obj.disagg_prefill_dp_rank, list)
+                else obj.disagg_prefill_dp_rank
+            )
+            if (
+                routed is not None
+                and prefill_dp is None
+                and (room % parallel.num_dp_ranks) != routed
+            ):
+                raise ValueError(
+                    f"Parallel sampling under follow_bootstrap_room cannot pin "
+                    f"routed_dp_rank={routed} when derived bootstrap_room={room} "
+                    f"maps to dp_rank={room % parallel.num_dp_ranks} "
+                    f"(num_dp_ranks={parallel.num_dp_ranks}). Set "
+                    f"SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1 or "
+                    f"pass disagg_prefill_dp_rank to allow mixed routing."
+                )
+
     async def generate_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
@@ -1227,6 +1288,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
 
         self._validate_routed_dp_rank(obj)
+        if isinstance(obj, GenerateReqInput):
+            self._validate_pd_parallel_sample_dp_pin(obj)
 
         self._init_req_state(obj, request)
         request_states = {
@@ -1258,6 +1321,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             await self._await_elastic_shrink_gate(obj)
             # Again: a shrink may have narrowed the width while this request waited.
             self._validate_routed_dp_rank(obj)
+            if isinstance(obj, GenerateReqInput):
+                self._validate_pd_parallel_sample_dp_pin(obj)
 
             async with self.model_update_lock.reader_lock:
                 await self._validate_and_resolve_lora(obj)
@@ -3266,13 +3331,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
 
             # A PD warmup would open an extra transfer on a sample's room.
-            # Prefill already caches the common prefix while serving the samples.
-            warmup_indices = (
-                range(batch_size)
-                if self.disaggregation_mode
-                not in (DisaggregationMode.PREFILL, DisaggregationMode.DECODE)
-                else ()
-            )
+            # Hostless prefills and fake-backend requests open no peer transfer
+            # and still benefit from warming the common prefix before fan-out.
+            warmup_indices = [
+                i for i in range(batch_size) if not self._needs_kv_handshake(objs[i])
+            ]
             for i in warmup_indices:
                 tmp_obj = copy.copy(objs[i])
                 # Warmup borrows the samples' LoRA references; only samples release

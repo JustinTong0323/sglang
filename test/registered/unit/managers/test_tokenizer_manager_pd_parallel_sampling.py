@@ -12,8 +12,13 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.disaggregation.base.conn import KVPoll  # noqa: E402
+from sglang.srt.disaggregation.common.conn import CommonKVManager  # noqa: E402
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
-from sglang.srt.managers.io_struct import GenerateReqInput  # noqa: E402
+from sglang.srt.managers.io_struct import (  # noqa: E402
+    GenerateReqInput,
+    derive_parallel_sample_bootstrap_room,
+)
 from sglang.srt.managers.tokenizer_manager import TokenizerManager  # noqa: E402
 from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
 
@@ -24,31 +29,54 @@ class _PastTheGuard(Exception):
     """Raised by the stubbed state init: the request got past the n > 1 check."""
 
 
-def _make_tm(mode: DisaggregationMode) -> TokenizerManager:
+def _make_tm(mode: DisaggregationMode, num_dp_ranks: int = 1) -> TokenizerManager:
     tm = TokenizerManager.__new__(TokenizerManager)
     tm.disaggregation_mode = mode
+    tm.elastic_worker_count = num_dp_ranks
     tm.auto_create_handle_loop = MagicMock()
     tm.enable_priority_scheduling = False
     tm._init_req_state = MagicMock(side_effect=_PastTheGuard)
     return tm
 
 
-def _request(n: int, bootstrap_host=None) -> GenerateReqInput:
+def _request(
+    n: int,
+    bootstrap_host=None,
+    bootstrap_room=None,
+    routed_dp_rank=None,
+    disagg_prefill_dp_rank=None,
+) -> GenerateReqInput:
     return GenerateReqInput(
         input_ids=[1, 2, 3],
         sampling_params={"n": n, "max_new_tokens": 4},
         bootstrap_host=bootstrap_host,
+        bootstrap_room=bootstrap_room,
+        routed_dp_rank=routed_dp_rank,
+        disagg_prefill_dp_rank=disagg_prefill_dp_rank,
     )
 
 
 def _submit(
-    tm: TokenizerManager, obj: GenerateReqInput, transfer_backend: str = "mooncake"
+    tm: TokenizerManager,
+    obj: GenerateReqInput,
+    transfer_backend: str = "mooncake",
+    num_dp_ranks: int = 1,
+    load_balance_method: str = "follow_bootstrap_room",
 ) -> None:
     async def drive():
         await tm.generate_request(obj).__anext__()
 
     disagg = SimpleNamespace(disaggregation_transfer_backend=transfer_backend)
-    with patch("sglang.srt.managers.tokenizer_manager.get_disagg", return_value=disagg):
+    parallel = SimpleNamespace(
+        num_dp_ranks=num_dp_ranks,
+        load_balance_method=load_balance_method,
+    )
+    with (
+        patch("sglang.srt.managers.tokenizer_manager.get_disagg", return_value=disagg),
+        patch(
+            "sglang.srt.managers.tokenizer_manager.get_parallel", return_value=parallel
+        ),
+    ):
         asyncio.run(drive())
 
 
@@ -84,22 +112,71 @@ class TestParallelSamplingUnderPD(CustomTestCase):
                 transfer_backend="fake",
             )
 
+    def test_dp_pin_preserved_for_power_of_two_dp_and_rejected_on_mismatch(self):
+        # Power-of-two DP=2 with routed_dp_rank=0 and room=100 preserves mod 2 == 0
+        # across all derived sample rooms.
+        with self.assertRaises(_PastTheGuard):
+            _submit(
+                _make_tm(DisaggregationMode.PREFILL, num_dp_ranks=2),
+                _request(
+                    n=3,
+                    bootstrap_host="10.0.0.1",
+                    bootstrap_room=100,
+                    routed_dp_rank=0,
+                ),
+                num_dp_ranks=2,
+            )
 
-@pytest.mark.parametrize(
-    "mode", [DisaggregationMode.PREFILL, DisaggregationMode.DECODE]
-)
-@pytest.mark.parametrize("rooms", [12345, [12345, 12346], [12345, 12345]])
-@pytest.mark.parametrize("stream", [False, True])
-def test_fanout_uses_all_normalized_rooms_without_warmup(mode, rooms, stream):
+        # Non-power-of-two DP=3 where a derived child room maps to a different rank
+        # is rejected before dispatch instead of failing mid-transfer.
+        with self.assertRaisesRegex(ValueError, "follow_bootstrap_room"):
+            _submit(
+                _make_tm(DisaggregationMode.PREFILL, num_dp_ranks=3),
+                _request(
+                    n=3,
+                    bootstrap_host="10.0.0.1",
+                    bootstrap_room=99,
+                    routed_dp_rank=0,
+                ),
+                num_dp_ranks=3,
+            )
+
+
+def test_scalar_rooms_do_not_consume_adjacent_caller_ids_and_match_rust():
+    # Golden vectors shared with rust/sglang-server/src/message/request.rs.
+    assert derive_parallel_sample_bootstrap_room(100, 0) == 100
+    assert derive_parallel_sample_bootstrap_room(100, 1) == 7826182628348269668
+    assert derive_parallel_sample_bootstrap_room(100, 2) == 5448640233849194596
+    assert derive_parallel_sample_bootstrap_room(101, 1) == 5808139794038648933
+    assert derive_parallel_sample_bootstrap_room(12345, 1) == 3705696670676367417
+    assert derive_parallel_sample_bootstrap_room(12345, 2) == 4239578640574701625
+
+    req_a = GenerateReqInput(
+        input_ids=[1, 2],
+        sampling_params={"n": 2, "max_new_tokens": 4},
+        bootstrap_host="10.0.0.1",
+        bootstrap_room=100,
+    )
+    req_b = GenerateReqInput(
+        input_ids=[3, 4],
+        sampling_params={"n": 2, "max_new_tokens": 4},
+        bootstrap_host="10.0.0.1",
+        bootstrap_room=101,
+    )
+    req_a.normalize_batch_and_arguments()
+    req_b.normalize_batch_and_arguments()
+    assert 101 not in req_a.bootstrap_room
+    assert set(req_a.bootstrap_room).isdisjoint(req_b.bootstrap_room)
+    for dp in (2, 4, 8, 16, 64, 1024):
+        assert all(room % dp == 100 % dp for room in req_a.bootstrap_room)
+
+
+def _drive_batch_fanout(
+    mode: DisaggregationMode,
+    request: GenerateReqInput,
+    transfer_backend: str = "mooncake",
+):
     async def run():
-        request = GenerateReqInput(
-            input_ids=[[1, 2], [3, 4]],
-            sampling_params={"n": 2, "max_new_tokens": 8},
-            bootstrap_host="10.0.0.1",
-            bootstrap_port=8998,
-            bootstrap_room=rooms,
-            stream=stream,
-        )
         request.normalize_batch_and_arguments()
         tm = TokenizerManager.__new__(TokenizerManager)
         tm.disaggregation_mode = mode
@@ -109,7 +186,10 @@ def test_fanout_uses_all_normalized_rooms_without_warmup(mode, rooms, stream):
 
         def init_state(obj):
             tm.rid_to_state[obj.rid] = SimpleNamespace(
-                time_stats=MagicMock(), lora_released=False
+                time_stats=MagicMock(),
+                lora_released=False,
+                unsent_dp_rank=None,
+                unsent_tokens=0,
             )
 
         async def tokenize(obj):
@@ -138,7 +218,34 @@ def test_fanout_uses_all_normalized_rooms_without_warmup(mode, rooms, stream):
         for rid in request.rid:
             init_state(SimpleNamespace(rid=rid))
         states = dict(tm.rid_to_state)
-        output = [row async for row in tm._handle_batch_request(request, None, states)]
+        disagg = SimpleNamespace(disaggregation_transfer_backend=transfer_backend)
+        with patch(
+            "sglang.srt.managers.tokenizer_manager.get_disagg", return_value=disagg
+        ):
+            output = [
+                row async for row in tm._handle_batch_request(request, None, states)
+            ]
+        return sent, output
+
+    return asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "mode", [DisaggregationMode.PREFILL, DisaggregationMode.DECODE]
+)
+@pytest.mark.parametrize("rooms", [12345, [12345, 12346]])
+@pytest.mark.parametrize("stream", [False, True])
+def test_fanout_uses_all_normalized_rooms_without_warmup(mode, rooms, stream):
+    def run_once():
+        request = GenerateReqInput(
+            input_ids=[[1, 2], [3, 4]],
+            sampling_params={"n": 2, "max_new_tokens": 8},
+            bootstrap_host="10.0.0.1",
+            bootstrap_port=8998,
+            bootstrap_room=rooms,
+            stream=stream,
+        )
+        sent, output = _drive_batch_fanout(mode, request)
         expected = [
             request.bootstrap_room[i + sample * 2]
             for i in range(2)
@@ -155,7 +262,72 @@ def test_fanout_uses_all_normalized_rooms_without_warmup(mode, rooms, stream):
         return expected
 
     # Both independently normalized sides must derive the same room identifiers.
-    assert asyncio.run(run()) == asyncio.run(run())
+    assert run_once() == run_once()
+
+
+def test_hostless_prefill_retains_prefix_warmup():
+    request = GenerateReqInput(
+        input_ids=[1, 2, 3],
+        sampling_params={"n": 2, "max_new_tokens": 8},
+        bootstrap_host=None,
+    )
+    sent, _ = _drive_batch_fanout(DisaggregationMode.PREFILL, request)
+    # 1 warmup (max_new_tokens == 0) + 2 parallel samples (max_new_tokens == 8).
+    assert [item.sampling_params.max_new_tokens for item in sent] == [0, 8, 8]
+
+
+def test_parallel_sample_rooms_isolate_kv_handshake_status_lifecycle():
+    import threading
+
+    prefill_req = GenerateReqInput(
+        input_ids=[1, 2, 3],
+        sampling_params={"n": 2, "max_new_tokens": 8},
+        bootstrap_host="10.0.0.1",
+        bootstrap_port=8998,
+        bootstrap_room=100,
+    )
+    decode_req = GenerateReqInput(
+        input_ids=[1, 2, 3],
+        sampling_params={"n": 2, "max_new_tokens": 8},
+        bootstrap_host="10.0.0.1",
+        bootstrap_port=8998,
+        bootstrap_room=100,
+    )
+    p_sent, _ = _drive_batch_fanout(DisaggregationMode.PREFILL, prefill_req)
+    d_sent, _ = _drive_batch_fanout(DisaggregationMode.DECODE, decode_req)
+    p_rooms = [item.bootstrap_room for item in p_sent]
+    d_rooms = [item.bootstrap_room for item in d_sent]
+    assert p_rooms == d_rooms
+    assert len(set(p_rooms)) == 2
+
+    # Exercise CommonKVManager room state transitions: completing and clearing
+    # sample 0's room must leave sample 1's handshake state intact.
+    kv_mgr = CommonKVManager.__new__(CommonKVManager)
+    kv_mgr.session_lock = threading.Lock()
+    kv_mgr.request_status = {}
+    kv_mgr._deferred_ack_targets = {}
+    kv_mgr._deferred_ack_poisoned_rooms = set()
+    kv_mgr._staging_outstanding = {}
+    kv_mgr._send_records = {}
+    kv_mgr.failure_records = {}
+    kv_mgr.pp_size = 1
+    kv_mgr.deferred_bootstrap = None
+    kv_mgr._notify_bootstrap = lambda *_args, **_kwargs: None
+
+    room0, room1 = p_rooms
+    kv_mgr.update_status(room0, KVPoll.Bootstrapping)
+    kv_mgr.update_status(room1, KVPoll.Bootstrapping)
+    kv_mgr.update_status(room0, KVPoll.WaitingForInput)
+    kv_mgr.update_status(room1, KVPoll.WaitingForInput)
+    kv_mgr.update_status(room0, KVPoll.Success)
+    assert kv_mgr.check_status(room0) == KVPoll.Success
+    assert kv_mgr.check_status(room1) == KVPoll.WaitingForInput
+
+    # Clearing room0 on conclusion must not disturb room1.
+    kv_mgr.request_status.pop(room0)
+    assert kv_mgr.check_status(room1) == KVPoll.WaitingForInput
+    kv_mgr.update_status(room1, KVPoll.Success)
+    assert kv_mgr.check_status(room1) == KVPoll.Success
 
 
 if __name__ == "__main__":

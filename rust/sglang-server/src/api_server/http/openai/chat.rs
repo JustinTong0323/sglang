@@ -331,7 +331,9 @@ async fn chat_completions(
             return_text_in_logprobs: want_logprobs.then_some(true),
             bootstrap_host: bootstrap_host.clone(),
             bootstrap_port,
-            bootstrap_room,
+            bootstrap_room: bootstrap_room.map(|room| {
+                crate::message::request::derive_parallel_sample_bootstrap_room(room, index)
+            }),
             routed_dp_rank: routing.routed_dp_rank,
             disagg_prefill_dp_rank: routing.disagg_prefill_dp_rank,
             // Python's thinking mode: the grammar starts after the reasoning,

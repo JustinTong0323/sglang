@@ -23,7 +23,6 @@ instead, such as sglang.srt.utils.common.
 from __future__ import annotations
 
 import copy
-import hashlib
 import logging
 import pickle
 import uuid
@@ -227,6 +226,38 @@ def _check_mm_routing_labels(labels, field_name: str, input_count: int) -> None:
                 f"{field_name} has a label longer than "
                 f"{MAX_MM_ROUTING_LABEL_BYTES} bytes"
             )
+
+
+_MASK64 = (1 << 64) - 1
+_SAMPLE_ROOM_SALT = 0x9E3779B97F4A7C15
+_DP_ALIGN_BITS = 10
+_DP_ALIGN_MASK = (1 << _DP_ALIGN_BITS) - 1
+_UPPER_ROOM_MASK = ((1 << (63 - _DP_ALIGN_BITS)) - 1) << _DP_ALIGN_BITS
+
+
+def derive_parallel_sample_bootstrap_room(base_room: int, sample_index: int) -> int:
+    """Derive a deterministic, distinct 63-bit room for parallel sample fan-out.
+
+    Sample 0 keeps ``base_room`` unchanged. Subsequent samples mix
+    ``(base_room, sample_index)`` into bits ``[10..62]`` via SplitMix64 while
+    preserving the low 10 bits of ``base_room`` so all samples of a prompt map
+    to the same DP rank for power-of-two DP sizes without colliding with
+    adjacent caller-allocated room IDs. Must stay bit-identical to Rust
+    ``derive_parallel_sample_bootstrap_room``.
+    """
+    if sample_index == 0:
+        return base_room
+    x = (base_room & _MASK64) ^ (
+        ((sample_index & _MASK64) * _SAMPLE_ROOM_SALT) & _MASK64
+    )
+    x = (x + _SAMPLE_ROOM_SALT) & _MASK64
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & _MASK64
+    x = (x ^ (x >> 31)) & _MASK64
+    derived = (x & _UPPER_ROOM_MASK) | (base_room & _DP_ALIGN_MASK)
+    if derived == base_room:
+        derived ^= 1 << _DP_ALIGN_BITS
+    return derived
 
 
 @dataclass
@@ -1124,30 +1155,23 @@ class GenerateReqInput:
         # Normalize bootstrap_room
         if self.bootstrap_room is None:
             self.bootstrap_room = [None] * num
-        elif not isinstance(self.bootstrap_room, list):
-            self.bootstrap_room = [self.bootstrap_room + i for i in range(num)]
-        elif isinstance(self.bootstrap_room, list):
+        else:
+            if isinstance(self.bootstrap_room, list):
+                prompt_rooms = list(self.bootstrap_room)
+            else:
+                prompt_rooms = [self.bootstrap_room + i for i in range(self.batch_size)]
             if self.parallel_sample_num > 1:
-                # Explicit per-prompt rooms need independent sample namespaces,
-                # even when callers choose adjacent room numbers.
                 self.bootstrap_room = [
                     (
-                        int.from_bytes(
-                            hashlib.blake2b(
-                                f"sglang:pd-sample:{room}:{index}:{sample}".encode(),
-                                digest_size=8,
-                            ).digest(),
-                            "little",
-                        )
-                        & ((1 << 63) - 1)
+                        derive_parallel_sample_bootstrap_room(room, sample)
                         if room is not None
                         else None
                     )
                     for sample in range(self.parallel_sample_num)
-                    for index, room in enumerate(self.bootstrap_room)
+                    for room in prompt_rooms
                 ]
             else:
-                self.bootstrap_room = list(self.bootstrap_room)
+                self.bootstrap_room = prompt_rooms
 
         # Normalize bootstrap_pair_key
         if self.bootstrap_pair_key is None:

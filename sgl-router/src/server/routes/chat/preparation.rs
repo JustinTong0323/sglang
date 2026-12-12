@@ -9,21 +9,21 @@ use super::pd_metadata::{Layout, PrefillMetadata};
 use crate::config::{ConflictPolicy, ModelConfig, ParamSpec, SamplingField, SamplingOverrides};
 use crate::discovery::ModelId;
 pub(super) use crate::proxy::grpc::BootstrapFields;
-use crate::proxy::grpc::{sampling_value, RoutingView};
+use crate::proxy::grpc::{RoutingView, sampling_value};
 use crate::server::error::ApiError;
 use crate::server::metrics::{InputIdsForwarding, MediaCounts, MetricsRegistry};
 use crate::state::kv_events::CacheNamespace;
 use crate::tokenizer::chat_formatter::ChatTemplateKwargs;
-use crate::tokenizer::prompt::{has_caller_input_ids, request_tokens_for, RequestTokens};
+use crate::tokenizer::prompt::{RequestTokens, has_caller_input_ids, request_tokens_for};
 use crate::tokenizer::{ForwardingScope, TokenizerRegistry};
 use axum::http::HeaderMap;
 use bytes::Bytes;
-use serde::de::IgnoredAny;
 use serde::Deserialize;
-use serde_json::{json, Number, Value};
+use serde::de::IgnoredAny;
+use serde_json::{Number, Value, json};
 use sglang_processor::openai::{
-    has_reasoning_alias, lower_chat, lower_completion, GenerateRequest, OpenAiHeaders,
-    OpenAiSettings, Responder, ROUTING_KEY_HEADER,
+    GenerateRequest, OpenAiHeaders, OpenAiSettings, ROUTING_KEY_HEADER, Responder,
+    has_reasoning_alias, lower_chat, lower_completion,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -423,14 +423,17 @@ impl Preprocessor {
         body: Bytes,
     ) -> Result<PreparedRequest, ApiError> {
         let value = Value::Object(serde_json::from_slice(&body).map_err(|_| invalid_request())?);
-        let input_logprobs = value["return_logprob"] == true;
+        let input_logprobs = value["return_logprob"] == true
+            || value["return_logprob"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item == true));
         let routed_experts_start = (value["return_routed_experts"] == true)
             .then(|| routed_experts_start_len(&value["routed_experts_start_len"]))
             .flatten();
         let mut request = self.generate_value(model, value, Some(body))?;
         if !request.streaming {
             request.prefill_metadata = PrefillMetadata {
-                input_logprobs: input_logprobs && !request.fans_out,
+                input_logprobs,
                 routed_experts_start,
                 layout: Layout::NATIVE,
             };
@@ -3070,9 +3073,11 @@ mod tests {
             SamplingValue::Unusable
         );
         let allow = overrides_of(ConflictPolicy::Allow, r#"{"temperature": 1}"#);
-        assert!(resolve_sampling_defaults(&allow, &fields, &metrics())
-            .unwrap()
-            .is_empty());
+        assert!(
+            resolve_sampling_defaults(&allow, &fields, &metrics())
+                .unwrap()
+                .is_empty()
+        );
         let reject = overrides_of(ConflictPolicy::Reject, r#"{"temperature": 1}"#);
         assert!(resolve_sampling_defaults(&reject, &fields, &metrics()).is_err());
 
