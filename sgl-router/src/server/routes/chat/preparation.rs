@@ -9,21 +9,21 @@ use super::pd_metadata::{Layout, PrefillMetadata};
 use crate::config::{ConflictPolicy, ModelConfig, ParamSpec, SamplingField, SamplingOverrides};
 use crate::discovery::ModelId;
 pub(super) use crate::proxy::grpc::BootstrapFields;
-use crate::proxy::grpc::{RoutingView, sampling_value};
+use crate::proxy::grpc::{sampling_value, RoutingView};
 use crate::server::error::ApiError;
 use crate::server::metrics::{InputIdsForwarding, MediaCounts, MetricsRegistry};
 use crate::state::kv_events::CacheNamespace;
 use crate::tokenizer::chat_formatter::ChatTemplateKwargs;
-use crate::tokenizer::prompt::{RequestTokens, has_caller_input_ids, request_tokens_for};
+use crate::tokenizer::prompt::{has_caller_input_ids, request_tokens_for, RequestTokens};
 use crate::tokenizer::{ForwardingScope, TokenizerRegistry};
 use axum::http::HeaderMap;
 use bytes::Bytes;
-use serde::Deserialize;
 use serde::de::IgnoredAny;
-use serde_json::{Number, Value, json};
+use serde::Deserialize;
+use serde_json::{json, Number, Value};
 use sglang_processor::openai::{
-    GenerateRequest, OpenAiHeaders, OpenAiSettings, ROUTING_KEY_HEADER, Responder,
-    has_reasoning_alias, lower_chat, lower_completion,
+    has_reasoning_alias, lower_chat, lower_completion, GenerateRequest, OpenAiHeaders,
+    OpenAiSettings, Responder, ROUTING_KEY_HEADER,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -3073,11 +3073,9 @@ mod tests {
             SamplingValue::Unusable
         );
         let allow = overrides_of(ConflictPolicy::Allow, r#"{"temperature": 1}"#);
-        assert!(
-            resolve_sampling_defaults(&allow, &fields, &metrics())
-                .unwrap()
-                .is_empty()
-        );
+        assert!(resolve_sampling_defaults(&allow, &fields, &metrics())
+            .unwrap()
+            .is_empty());
         let reject = overrides_of(ConflictPolicy::Reject, r#"{"temperature": 1}"#);
         assert!(resolve_sampling_defaults(&reject, &fields, &metrics()).is_err());
 
