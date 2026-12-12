@@ -1060,7 +1060,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.model_update_tmp: List[UpdateWeightFromDiskReqOutput] = []
         self.is_pause = False
         self.is_pause_cond = asyncio.Condition()
-        # Waiters keyed by control request_id for pause/continue broadcasts
+        # Waiters keyed by internal control_id for pause/continue broadcasts
         self._pause_continue_waiters: Dict[str, asyncio.Future] = {}
         # Serializes checkpoint prepare and restore within this process.
         self.checkpoint_lock = asyncio.Lock()
@@ -3521,15 +3521,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Its receive loop must consume the router's broadcast acknowledgement.
         self.auto_create_handle_loop()
         loop = asyncio.get_event_loop()
-        request_id = obj.request_id or uuid.uuid4().hex
-        obj.request_id = request_id
+        # Always mint a fresh internal correlation ID per dispatch so overlapping
+        # control calls (even with caller-reused IDs) never overwrite a waiter.
+        control_id = uuid.uuid4().hex
+        dispatch_obj = copy.copy(obj)
+        dispatch_obj.control_id = control_id
         future = loop.create_future()
-        self._pause_continue_waiters[request_id] = future
+        self._pause_continue_waiters[control_id] = future
         try:
-            self._dispatch_to_scheduler(obj)
+            self._dispatch_to_scheduler(dispatch_obj)
             await future
         finally:
-            self._pause_continue_waiters.pop(request_id, None)
+            self._pause_continue_waiters.pop(control_id, None)
 
     def _handle_pause_continue_broadcast(self, obj: PauseContinueBroadcastReq):
         """Called from handle_loop when a broadcast arrives from the router."""
@@ -3545,9 +3548,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 self.is_pause = False
                 self.is_pause_cond.notify_all()
 
-        # Resolve only the pending waiter whose control request ID matches.
-        if obj.request_id is not None:
-            future = self._pause_continue_waiters.pop(obj.request_id, None)
+        # Resolve only the pending waiter whose internal control_id matches.
+        if obj.control_id is not None:
+            future = self._pause_continue_waiters.pop(obj.control_id, None)
             if future is not None and not future.done():
                 future.set_result(True)
 

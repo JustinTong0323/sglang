@@ -44,7 +44,7 @@ def test_first_control_request_starts_broadcast_receiver(pause):
             inbox.put_nowait(
                 PauseContinueBroadcastReq(
                     is_pause=isinstance(obj, PauseGenerationReqInput),
-                    request_id=obj.request_id,
+                    control_id=obj.control_id,
                 )
             )
 
@@ -65,6 +65,28 @@ def test_first_control_request_starts_broadcast_receiver(pause):
     asyncio.run(run())
 
 
+def _make_zmq_worker(worker_in):
+    worker = object.__new__(TokenizerManager)
+    worker.is_pause_cond = asyncio.Condition()
+    worker.is_pause = False
+    worker._pause_continue_waiters = {}
+    worker.recv_from_detokenizer = worker_in
+    worker.soft_watchdog = SimpleNamespace(
+        disable=lambda: nullcontext(),
+        feed=lambda: None,
+    )
+    worker.last_receive_tstamp = 0.0
+    worker._result_dispatcher = TypeBasedDispatcher(
+        [
+            (
+                PauseContinueBroadcastReq,
+                worker._handle_pause_continue_broadcast,
+            ),
+        ]
+    )
+    return worker
+
+
 def test_queued_older_pause_broadcast_does_not_ack_subsequent_continue():
     """Production handle_loop must not resolve a continue waiter on an older pause."""
 
@@ -78,25 +100,7 @@ def test_queued_older_pause_broadcast_does_not_ack_subsequent_continue():
             worker_in.bind(endpoint)
             router_out.connect(endpoint)
 
-            worker = object.__new__(TokenizerManager)
-            worker.is_pause_cond = asyncio.Condition()
-            worker.is_pause = False
-            worker._pause_continue_waiters = {}
-            worker.recv_from_detokenizer = worker_in
-            worker.soft_watchdog = SimpleNamespace(
-                disable=lambda: nullcontext(),
-                feed=lambda: None,
-            )
-            worker.last_receive_tstamp = 0.0
-            worker._result_dispatcher = TypeBasedDispatcher(
-                [
-                    (
-                        PauseContinueBroadcastReq,
-                        worker._handle_pause_continue_broadcast,
-                    ),
-                ]
-            )
-
+            worker = _make_zmq_worker(worker_in)
             dispatched = []
 
             def start_receiver(_self):
@@ -116,7 +120,7 @@ def test_queued_older_pause_broadcast_does_not_ack_subsequent_continue():
                 router_out,
                 PauseContinueBroadcastReq(
                     is_pause=True,
-                    request_id="worker-a-pause",
+                    control_id="worker-a-pause",
                 ),
             )
 
@@ -135,14 +139,94 @@ def test_queued_older_pause_broadcast_does_not_ack_subsequent_continue():
             assert len(dispatched) == 1
             assert not continue_task.done()
 
-            # Once the router broadcasts the matching continue request_id,
+            # Once the router broadcasts the matching continue control_id,
             # worker B unpauses and resolves the continue request.
             await async_sock_send(
                 router_out,
                 PauseContinueBroadcastReq(
                     is_pause=False,
-                    request_id=dispatched[0].request_id,
+                    control_id=dispatched[0].control_id,
                 ),
+            )
+            await asyncio.wait_for(continue_task, timeout=1)
+            assert worker.is_pause is False
+            assert worker._pause_continue_waiters == {}
+        finally:
+            if handle_task is not None:
+                handle_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await handle_task
+            router_out.close(linger=0)
+            worker_in.close(linger=0)
+            context.term()
+
+    asyncio.run(run())
+
+
+def test_overlapping_pause_and_continue_with_reused_caller_id_do_not_collide():
+    """Overlapping calls supplying the same ID must get distinct internal waiters."""
+
+    async def run():
+        context = zmq.asyncio.Context()
+        endpoint = f"inproc://pause-continue-overlap-{uuid.uuid4().hex}"
+        router_out = context.socket(zmq.PUSH)
+        worker_in = context.socket(zmq.PULL)
+        handle_task = None
+        try:
+            worker_in.bind(endpoint)
+            router_out.connect(endpoint)
+
+            worker = _make_zmq_worker(worker_in)
+            dispatched = []
+
+            def start_receiver(_self):
+                nonlocal handle_task
+                if handle_task is None:
+                    handle_task = asyncio.create_task(worker.handle_loop())
+
+            def dispatch(_self, obj):
+                dispatched.append(obj)
+
+            worker.auto_create_handle_loop = MethodType(start_receiver, worker)
+            worker._dispatch_to_scheduler = MethodType(dispatch, worker)
+
+            # Both overlapping requests supply the exact same caller ID.
+            pause_req = PauseGenerationReqInput(mode="retract", control_id="same-id")
+            continue_req = ContinueGenerationReqInput(control_id="same-id")
+
+            pause_task = asyncio.create_task(
+                worker._pause_continue_through_router(pause_req)
+            )
+            continue_task = asyncio.create_task(
+                worker._pause_continue_through_router(continue_req)
+            )
+
+            for _ in range(20):
+                if len(dispatched) == 2:
+                    break
+                await asyncio.sleep(0.01)
+
+            assert len(dispatched) == 2
+            pause_id = dispatched[0].control_id
+            continue_id = dispatched[1].control_id
+            assert pause_id is not None and continue_id is not None
+            assert pause_id != continue_id
+            assert pause_id != "same-id" and continue_id != "same-id"
+            assert len(worker._pause_continue_waiters) == 2
+
+            # Pause broadcast arrives first: only pause_task resolves, continue_task waits.
+            await async_sock_send(
+                router_out,
+                PauseContinueBroadcastReq(is_pause=True, control_id=pause_id),
+            )
+            await asyncio.wait_for(pause_task, timeout=1)
+            assert worker.is_pause is True
+            assert not continue_task.done()
+
+            # Continue broadcast arrives next: continue_task resolves and unpauses worker.
+            await async_sock_send(
+                router_out,
+                PauseContinueBroadcastReq(is_pause=False, control_id=continue_id),
             )
             await asyncio.wait_for(continue_task, timeout=1)
             assert worker.is_pause is False
