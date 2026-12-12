@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 from array import array
 from collections import deque
 from contextlib import nullcontext
@@ -1059,8 +1060,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.model_update_tmp: List[UpdateWeightFromDiskReqOutput] = []
         self.is_pause = False
         self.is_pause_cond = asyncio.Condition()
-        # Future for awaiting pause/continue broadcast confirmation
-        self._pause_continue_future: Optional[asyncio.Future] = None
+        # Waiters keyed by control request_id for pause/continue broadcasts
+        self._pause_continue_waiters: Dict[str, asyncio.Future] = {}
         # Serializes checkpoint prepare and restore within this process.
         self.checkpoint_lock = asyncio.Lock()
         # Whether the last checkpoint reply had a rank outside RUNNING, so
@@ -3520,9 +3521,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Its receive loop must consume the router's broadcast acknowledgement.
         self.auto_create_handle_loop()
         loop = asyncio.get_event_loop()
-        self._pause_continue_future = loop.create_future()
-        self._dispatch_to_scheduler(obj)
-        await self._pause_continue_future
+        request_id = obj.request_id or uuid.uuid4().hex
+        obj.request_id = request_id
+        future = loop.create_future()
+        self._pause_continue_waiters[request_id] = future
+        try:
+            self._dispatch_to_scheduler(obj)
+            await future
+        finally:
+            self._pause_continue_waiters.pop(request_id, None)
 
     def _handle_pause_continue_broadcast(self, obj: PauseContinueBroadcastReq):
         """Called from handle_loop when a broadcast arrives from the router."""
@@ -3538,10 +3545,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 self.is_pause = False
                 self.is_pause_cond.notify_all()
 
-        # Resolve the pending future if this worker initiated the pause/continue
-        if self._pause_continue_future and not self._pause_continue_future.done():
-            self._pause_continue_future.set_result(True)
-            self._pause_continue_future = None
+        # Resolve only the pending waiter whose control request ID matches.
+        if obj.request_id is not None:
+            future = self._pause_continue_waiters.pop(obj.request_id, None)
+            if future is not None and not future.done():
+                future.set_result(True)
 
     async def update_weights_from_disk(
         self,
