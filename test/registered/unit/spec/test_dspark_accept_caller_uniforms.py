@@ -43,7 +43,18 @@ def _sampling_info(bs: int, *, truncates: bool = False):
     )
 
 
-def _fake_chain_sampler(captured: dict):
+def _sample_from_probs(probs: torch.Tensor, u: float) -> int:
+    total = float(probs.sum().item())
+    if total <= 0.0:
+        return int(torch.argmax(probs).item())
+    cdf = torch.cumsum(probs / total, dim=-1)
+    idx = int(torch.searchsorted(cdf, torch.tensor(u, dtype=cdf.dtype)).item())
+    return min(idx, probs.numel() - 1)
+
+
+def _reference_chain_sampler(captured: dict):
+    """Exact CPU reference for speculative chain rejection + residual/bonus sampling."""
+
     def _sampler(
         *,
         predicts,
@@ -52,28 +63,55 @@ def _fake_chain_sampler(captured: dict):
         candidates,
         uniform_samples,
         uniform_samples_for_final_sampling,
+        draft_probs,
         target_probs=None,
+        target_logits=None,
+        temperatures=None,
         **kwargs,
     ):
+        assert uniform_samples_for_final_sampling.is_contiguous(), (
+            "downstream Triton kernels index uniform_samples_final with unit stride"
+        )
         captured["uniform_samples"] = uniform_samples.clone()
         captured["uniform_samples_final"] = uniform_samples_for_final_sampling.clone()
+        captured["uniform_samples_final_is_contiguous"] = (
+            uniform_samples_for_final_sampling.is_contiguous()
+        )
         captured["target_probs"] = (
             None if target_probs is None else target_probs.clone()
         )
-        # Encode deterministic outputs derived directly from the draws so any
-        # mismatch in RNG order or shape changes the returned accept outcome.
         bs, width = candidates.shape
         gamma = width - 1
-        accept_token_num.copy_(
-            (uniform_samples[:, :gamma] < 0.5).sum(dim=-1).to(torch.int32)
-        )
+        if target_probs is None:
+            logits = target_logits.view(bs, width, -1)
+            probs = torch.softmax(logits / temperatures.view(bs, 1, 1), dim=-1)
+        else:
+            probs = target_probs
         for row in range(bs):
-            bonus_idx = int(accept_index[row, accept_token_num[row]].item())
-            predicts[bonus_idx] = int(
-                (uniform_samples_for_final_sampling[row] * 1000).item()
-            )
+            accepted = 0
+            u_final = float(uniform_samples_for_final_sampling[row].item())
+            for step in range(gamma):
+                tok = int(candidates[row, step + 1].item())
+                p_tok = float(probs[row, step, tok].item())
+                q_tok = float(draft_probs[row, step, tok].item())
+                if float(uniform_samples[row, step].item()) * q_tok <= p_tok:
+                    accepted += 1
+                else:
+                    residual = torch.clamp(
+                        probs[row, step] - draft_probs[row, step], min=0.0
+                    )
+                    bonus_tok = _sample_from_probs(residual, u_final)
+                    break
+            else:
+                bonus_tok = _sample_from_probs(probs[row, gamma], u_final)
+            accept_token_num[row] = accepted
+            bonus_idx = int(accept_index[row, accepted].item())
+            predicts[bonus_idx] = bonus_tok
 
     return _sampler
+
+
+_fake_chain_sampler = _reference_chain_sampler
 
 
 class TestAcceptSamplingCallerUniforms(CustomTestCase):
@@ -315,10 +353,97 @@ class TestAcceptSamplingCallerUniforms(CustomTestCase):
         torch.testing.assert_close(captured["uniform_samples"], predrawn)
         torch.testing.assert_close(captured["uniform_samples_final"], predrawn_final)
         torch.testing.assert_close(captured["target_probs"], precomputed_probs)
-        torch.testing.assert_close(
-            correct_len, torch.full((bs,), gamma, dtype=torch.int32)
+        assert captured["uniform_samples_final_is_contiguous"]
+        assert correct_len.dtype == torch.int32
+        assert bonus.dtype == torch.int64
+        torch.testing.assert_close(trim, torch.zeros(bs, dtype=torch.int32))
+
+    def test_supplied_uniforms_and_strided_final_slice_control_accept_len_and_bonus(
+        self,
+    ):
+        # Craft deterministic target/draft distributions where each row hits a
+        # distinct accept length (0, 1, 2) and residual/bonus token, using a
+        # non-contiguous uniform_samples_final slice u[:, -1] (stride gamma+1).
+        bs, gamma, vocab = 3, 2, 4
+        width = gamma + 1
+        candidates = torch.tensor(
+            [
+                [0, 1, 2],
+                [0, 1, 2],
+                [0, 1, 2],
+            ],
+            dtype=torch.int64,
         )
-        torch.testing.assert_close(bonus, torch.full((bs,), 750, dtype=torch.int64))
+        # Draft puts 0.8 on candidate token at step 0 (tok 1) and step 1 (tok 2).
+        draft_probs = torch.zeros(bs, gamma, vocab, dtype=torch.float32)
+        draft_probs[:, 0, 1] = 0.8
+        draft_probs[:, 0, 0] = 0.2
+        draft_probs[:, 1, 2] = 0.8
+        draft_probs[:, 1, 0] = 0.2
+
+        # Target puts 0.4 on draft candidate -> accept threshold p/q = 0.5.
+        # Residual mass sits cleanly on tokens 2 (0.2) and 3 (0.4), normalized
+        # to [0, 0, 1/3, 2/3]; bonus step (step 2) puts [0.25, 0.25, 0.25, 0.25].
+        target_probs = torch.zeros(bs, width, vocab, dtype=torch.float32)
+        target_probs[:, 0] = torch.tensor([0.0, 0.4, 0.2, 0.4])
+        target_probs[:, 1] = torch.tensor([0.0, 0.2, 0.4, 0.4])
+        target_probs[:, 2] = torch.tensor([0.25, 0.25, 0.25, 0.25])
+        target_logits = torch.log(target_probs.clamp_min(1e-6)).view(bs * width, vocab)
+
+        # Single combined (bs, gamma + 1) draw tensor: u[:, -1] has stride 3!
+        # Row 0: u0=0.9 > 0.5 -> reject at step 0 (len=0); u_final=0.1 -> residual tok 2
+        # Row 1: u0=0.1 <= 0.5, u1=0.9 > 0.5 -> accept 1, reject step 1 (len=1); u_final=0.9 -> residual tok 3
+        # Row 2: u0=0.1, u1=0.1 -> accept all (len=2); u_final=0.6 -> bonus tok 2
+        u = torch.tensor(
+            [
+                [0.9, 0.1, 0.1],
+                [0.1, 0.9, 0.9],
+                [0.1, 0.1, 0.6],
+            ],
+            dtype=torch.float32,
+        )
+        strided_final = u[:, -1]
+        assert not strided_final.is_contiguous()
+
+        info = _sampling_info(bs, truncates=True)
+        draft_input = SimpleNamespace(max_top_k=None, uniform_top_k_value=None)
+        captured: dict = {}
+
+        with (
+            patch.object(
+                dspark_accept,
+                "_get_or_create_chain_verify_buffers",
+                side_effect=lambda bs, draft_token_num, device: _fake_buffers(
+                    bs, draft_token_num, device
+                ),
+            ),
+            patch.object(
+                dspark_accept,
+                "chain_speculative_sampling_triton",
+                side_effect=_reference_chain_sampler(captured),
+            ),
+        ):
+            correct_len, bonus, trim = dspark_accept.AcceptSampling.torch(
+                candidates=candidates,
+                target_logits=target_logits,
+                draft_probs=draft_probs,
+                sampling_info=info,
+                draft_input=draft_input,
+                gamma=gamma,
+                verify_num_draft_tokens=width,
+                uniform_samples=u[:, :gamma],
+                uniform_samples_final=strided_final,
+                target_probs=target_probs,
+            )
+
+        assert captured["uniform_samples_final_is_contiguous"]
+        torch.testing.assert_close(
+            captured["uniform_samples_final"], strided_final.contiguous()
+        )
+        torch.testing.assert_close(
+            correct_len, torch.tensor([0, 1, 2], dtype=torch.int32)
+        )
+        torch.testing.assert_close(bonus, torch.tensor([2, 3, 2], dtype=torch.int64))
         torch.testing.assert_close(trim, torch.zeros(bs, dtype=torch.int32))
 
 

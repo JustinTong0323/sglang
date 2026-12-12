@@ -136,13 +136,16 @@ def _accept_sampling_core(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
-    uniform_width = candidates.shape[1] if _is_npu else gamma
     if uniform_samples is None:
         uniform_samples = torch.rand(
-            (bs, uniform_width), dtype=torch.float32, device=device
+            (bs, candidates.shape[1] if _is_npu else gamma),
+            dtype=torch.float32,
+            device=device,
         )
     if uniform_samples_final is None:
         uniform_samples_final = torch.rand((bs,), dtype=torch.float32, device=device)
+    else:
+        uniform_samples_final = uniform_samples_final.contiguous()
     plain = not sampling_info.facts.truncates
     if (
         _SPLIT_ACCEPT
