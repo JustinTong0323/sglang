@@ -446,6 +446,75 @@ class TestAcceptSamplingCallerUniforms(CustomTestCase):
         torch.testing.assert_close(bonus, torch.tensor([2, 3, 2], dtype=torch.int64))
         torch.testing.assert_close(trim, torch.zeros(bs, dtype=torch.int32))
 
+    def test_mismatched_caller_tensor_shapes_raise_value_error(self):
+        bs, gamma, vocab = 2, 3, 12
+        width = gamma + 1
+        candidates = torch.zeros((bs, width), dtype=torch.int64)
+        target_logits = torch.zeros((bs * width, vocab), dtype=torch.float32)
+        draft_probs = torch.full((bs, gamma, vocab), 1.0 / vocab, dtype=torch.float32)
+        info = _sampling_info(bs, truncates=True)
+        draft_input = SimpleNamespace(max_top_k=None, uniform_top_k_value=None)
+
+        # Wrong vocab width with same total element count must NOT be reshaped silently.
+        bad_target_probs_cases = [
+            torch.zeros((bs, width, vocab // 2), dtype=torch.float32),
+            torch.zeros((bs * width * 2, vocab // 2), dtype=torch.float32),
+            torch.zeros((bs + 1, width, vocab), dtype=torch.float32),
+            torch.zeros((bs, width - 1, vocab), dtype=torch.float32),
+            torch.zeros((bs * width * vocab,), dtype=torch.float32),
+        ]
+        for bad_probs in bad_target_probs_cases:
+            with self.subTest(target_probs_shape=tuple(bad_probs.shape)):
+                with self.assertRaisesRegex(ValueError, "target_probs must have shape"):
+                    dspark_accept.AcceptSampling.torch(
+                        candidates=candidates,
+                        target_logits=target_logits,
+                        draft_probs=draft_probs,
+                        sampling_info=info,
+                        draft_input=draft_input,
+                        gamma=gamma,
+                        verify_num_draft_tokens=width,
+                        target_probs=bad_probs,
+                    )
+
+        for bad_u in (
+            torch.zeros((bs, width), dtype=torch.float32),
+            torch.zeros((bs + 1, gamma), dtype=torch.float32),
+        ):
+            with self.subTest(uniform_samples_shape=tuple(bad_u.shape)):
+                with self.assertRaisesRegex(
+                    ValueError, "uniform_samples must have shape"
+                ):
+                    dspark_accept.AcceptSampling.torch(
+                        candidates=candidates,
+                        target_logits=target_logits,
+                        draft_probs=draft_probs,
+                        sampling_info=info,
+                        draft_input=draft_input,
+                        gamma=gamma,
+                        verify_num_draft_tokens=width,
+                        uniform_samples=bad_u,
+                    )
+
+        for bad_u_final in (
+            torch.zeros((bs, 1), dtype=torch.float32),
+            torch.zeros((bs + 1,), dtype=torch.float32),
+        ):
+            with self.subTest(uniform_samples_final_shape=tuple(bad_u_final.shape)):
+                with self.assertRaisesRegex(
+                    ValueError, "uniform_samples_final must have shape"
+                ):
+                    dspark_accept.AcceptSampling.torch(
+                        candidates=candidates,
+                        target_logits=target_logits,
+                        draft_probs=draft_probs,
+                        sampling_info=info,
+                        draft_input=draft_input,
+                        gamma=gamma,
+                        verify_num_draft_tokens=width,
+                        uniform_samples_final=bad_u_final,
+                    )
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
