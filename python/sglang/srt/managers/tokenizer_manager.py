@@ -1221,51 +1221,73 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             transfer_backend=transfer_backend,
         )
 
-    def _validate_pd_parallel_sample_dp_pin(self, obj: GenerateReqInput) -> None:
+    def _validate_pd_parallel_sample_rooms(self, obj: GenerateReqInput) -> None:
         if (
-            self.disaggregation_mode != DisaggregationMode.PREFILL
+            self.disaggregation_mode
+            not in (DisaggregationMode.PREFILL, DisaggregationMode.DECODE)
             or obj.parallel_sample_num <= 1
             or obj.bootstrap_room is None
         ):
             return
         parallel = get_parallel()
-        if (
-            parallel.num_dp_ranks <= 1
-            or parallel.load_balance_method != "follow_bootstrap_room"
-            or envs.SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK.get()
-        ):
-            return
+        check_dp_pin = (
+            self.disaggregation_mode == DisaggregationMode.PREFILL
+            and parallel.num_dp_ranks > 1
+            and parallel.load_balance_method == "follow_bootstrap_room"
+            and not envs.SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK.get()
+        )
         rooms = (
             obj.bootstrap_room
             if isinstance(obj.bootstrap_room, list)
             else [obj.bootstrap_room]
         )
-        for idx, room in enumerate(rooms):
-            if room is None:
+        seen_rooms: set[int] = set()
+        for prompt_index in range(obj.batch_size):
+            # Hostless prefills and fake-backend requests open no real transfer.
+            if not self._needs_kv_handshake(obj[prompt_index]):
                 continue
-            routed = (
-                obj.routed_dp_rank[idx]
-                if isinstance(obj.routed_dp_rank, list)
-                else obj.routed_dp_rank
-            )
-            prefill_dp = (
-                obj.disagg_prefill_dp_rank[idx]
-                if isinstance(obj.disagg_prefill_dp_rank, list)
-                else obj.disagg_prefill_dp_rank
-            )
-            if (
-                routed is not None
-                and prefill_dp is None
-                and (room % parallel.num_dp_ranks) != routed
-            ):
-                raise ValueError(
-                    f"Parallel sampling under follow_bootstrap_room cannot pin "
-                    f"routed_dp_rank={routed} when derived bootstrap_room={room} "
-                    f"maps to dp_rank={room % parallel.num_dp_ranks} "
-                    f"(num_dp_ranks={parallel.num_dp_ranks}). Set "
-                    f"SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1 or "
-                    f"pass disagg_prefill_dp_rank to allow mixed routing."
+            for sample_index in range(obj.parallel_sample_num):
+                idx = prompt_index + sample_index * obj.batch_size
+                room = rooms[idx]
+                if room is None:
+                    continue
+                if room == 0:
+                    raise ValueError(
+                        "bootstrap_room=0 is reserved as the unwritten metadata "
+                        "sentinel for real PD transfers; pass a non-zero "
+                        "bootstrap_room."
+                    )
+                if room in seen_rooms:
+                    raise ValueError(
+                        f"Duplicate bootstrap_room={room} in parallel PD batch; "
+                        f"pass distinct per-prompt rooms."
+                    )
+                seen_rooms.add(room)
+                if not check_dp_pin:
+                    continue
+                routed = (
+                    obj.routed_dp_rank[idx]
+                    if isinstance(obj.routed_dp_rank, list)
+                    else obj.routed_dp_rank
                 )
+                prefill_dp = (
+                    obj.disagg_prefill_dp_rank[idx]
+                    if isinstance(obj.disagg_prefill_dp_rank, list)
+                    else obj.disagg_prefill_dp_rank
+                )
+                if (
+                    routed is not None
+                    and prefill_dp is None
+                    and (room % parallel.num_dp_ranks) != routed
+                ):
+                    raise ValueError(
+                        f"Parallel sampling under follow_bootstrap_room cannot pin "
+                        f"routed_dp_rank={routed} when derived bootstrap_room={room} "
+                        f"maps to dp_rank={room % parallel.num_dp_ranks} "
+                        f"(num_dp_ranks={parallel.num_dp_ranks}). Set "
+                        f"SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1 or "
+                        f"pass disagg_prefill_dp_rank to allow mixed routing."
+                    )
 
     async def generate_request(
         self,
@@ -1289,7 +1311,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         self._validate_routed_dp_rank(obj)
         if isinstance(obj, GenerateReqInput):
-            self._validate_pd_parallel_sample_dp_pin(obj)
+            self._validate_pd_parallel_sample_rooms(obj)
 
         self._init_req_state(obj, request)
         request_states = {
@@ -1322,7 +1344,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # Again: a shrink may have narrowed the width while this request waited.
             self._validate_routed_dp_rank(obj)
             if isinstance(obj, GenerateReqInput):
-                self._validate_pd_parallel_sample_dp_pin(obj)
+                self._validate_pd_parallel_sample_rooms(obj)
 
             async with self.model_update_lock.reader_lock:
                 await self._validate_and_resolve_lora(obj)

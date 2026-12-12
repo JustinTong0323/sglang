@@ -1396,7 +1396,7 @@ pub(crate) fn derive_parallel_sample_bootstrap_room(base_room: i64, sample_index
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^= x >> 31;
     let mut derived = ((x & UPPER_ROOM_MASK) | (base & DP_ALIGN_MASK)) as i64;
-    if derived == base_room {
+    if derived == base_room || derived == 0 {
         derived ^= 1_i64 << DP_ALIGN_BITS;
     }
     derived

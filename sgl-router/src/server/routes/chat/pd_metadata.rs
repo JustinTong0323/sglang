@@ -76,6 +76,19 @@ impl PrefillMetadata {
                         changed |= merge_experts(prefill, decode, start, layout).is_some();
                     }
                 }
+                (Value::Object(_), Value::Object(_)) if layout == Layout::OPENAI_META_INFO => {
+                    if let (Some(p_choices), Some(d_choices)) = (
+                        prefill.get("choices").and_then(Value::as_array),
+                        decode.get_mut("choices").and_then(Value::as_array_mut),
+                    ) {
+                        if p_choices.len() == d_choices.len() {
+                            for (p_choice, d_choice) in p_choices.iter().zip(d_choices) {
+                                changed |= merge_experts(p_choice, d_choice, start, Layout::NATIVE)
+                                    .is_some();
+                            }
+                        }
+                    }
+                }
                 (Value::Object(_), Value::Object(_)) => {
                     changed |= merge_experts(&prefill, &mut decode, start, layout).is_some();
                 }
@@ -91,15 +104,24 @@ impl PrefillMetadata {
 }
 
 fn merge_input_logprobs(prefill: &Value, decode: &mut Value) -> bool {
-    const PATH: &str = "/meta_info/input_token_logprobs";
-    if let (Some(p), Some(d)) = (
-        prefill.pointer(PATH).and_then(Value::as_array),
-        decode.pointer_mut(PATH).and_then(Value::as_array_mut),
-    ) {
-        d.splice(0..0, p.iter().cloned());
-        return true;
+    const PATHS: [&str; 3] = [
+        "/meta_info/input_token_logprobs",
+        "/meta_info/input_top_logprobs",
+        "/meta_info/input_token_ids_logprobs",
+    ];
+    let mut changed = false;
+    for path in PATHS {
+        if let (Some(p), Some(d)) = (
+            prefill.pointer(path).and_then(Value::as_array),
+            decode.pointer_mut(path).and_then(Value::as_array_mut),
+        ) {
+            if !p.is_empty() {
+                d.splice(0..0, p.iter().cloned());
+                changed = true;
+            }
+        }
     }
-    false
+    changed
 }
 
 fn merge_experts(prefill: &Value, decode: &mut Value, start: i64, layout: Layout) -> Option<()> {
@@ -300,12 +322,36 @@ mod tests {
             ..Default::default()
         };
         let p = json!([
-            {"meta_info": {"input_token_logprobs": [[null, 1, null], [-0.5, 2, null]]}},
-            {"meta_info": {"input_token_logprobs": [[null, 1, null], [-0.5, 2, null]]}},
+            {
+                "meta_info": {
+                    "input_token_logprobs": [[null, 1, null], [-0.5, 2, null]],
+                    "input_top_logprobs": [null, [[-0.5, 2, null], [-1.2, 3, null]]],
+                    "input_token_ids_logprobs": [null, [[-0.5, 2, null]]]
+                }
+            },
+            {
+                "meta_info": {
+                    "input_token_logprobs": [[null, 1, null], [-0.5, 2, null]],
+                    "input_top_logprobs": [null, [[-0.5, 2, null], [-1.2, 3, null]]],
+                    "input_token_ids_logprobs": [null, [[-0.5, 2, null]]]
+                }
+            },
         ]);
         let d = json!([
-            {"meta_info": {"input_token_logprobs": []}},
-            {"meta_info": {"input_token_logprobs": []}},
+            {
+                "meta_info": {
+                    "input_token_logprobs": [],
+                    "input_top_logprobs": [],
+                    "input_token_ids_logprobs": []
+                }
+            },
+            {
+                "meta_info": {
+                    "input_token_logprobs": [],
+                    "input_top_logprobs": [],
+                    "input_token_ids_logprobs": []
+                }
+            },
         ]);
         let merged = flags
             .merge(
@@ -315,5 +361,45 @@ mod tests {
             .unwrap();
         let merged: Value = serde_json::from_slice(&merged).unwrap();
         assert_eq!(merged, p);
+    }
+
+    #[test]
+    fn merges_routed_experts_across_all_openai_meta_info_choices() {
+        let flags = PrefillMetadata {
+            routed_experts_start: Some(0),
+            layout: Layout::OPENAI_META_INFO,
+            ..Default::default()
+        };
+        let p = json!({
+            "choices": [
+                {"meta_info": {"routed_experts": BASE64_STANDARD.encode([1_u8; 8])}},
+                {"meta_info": {"routed_experts": BASE64_STANDARD.encode([2_u8; 8])}}
+            ],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 2}
+        });
+        let d = json!({
+            "choices": [
+                {"meta_info": {"prompt_tokens": 2, "completion_tokens": 2,
+                               "routed_experts": BASE64_STANDARD.encode([8_u8; 4])}},
+                {"meta_info": {"prompt_tokens": 2, "completion_tokens": 2,
+                               "routed_experts": BASE64_STANDARD.encode([9_u8; 4])}}
+            ],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 4}
+        });
+        let merged = flags
+            .merge(
+                &serde_json::to_vec(&p).unwrap(),
+                &serde_json::to_vec(&d).unwrap(),
+            )
+            .unwrap();
+        let merged: Value = serde_json::from_slice(&merged).unwrap();
+        assert_eq!(
+            merged["choices"][0]["meta_info"]["routed_experts"],
+            BASE64_STANDARD.encode([1, 1, 1, 1, 1, 1, 1, 1, 8, 8, 8, 8])
+        );
+        assert_eq!(
+            merged["choices"][1]["meta_info"]["routed_experts"],
+            BASE64_STANDARD.encode([2, 2, 2, 2, 2, 2, 2, 2, 9, 9, 9, 9])
+        );
     }
 }

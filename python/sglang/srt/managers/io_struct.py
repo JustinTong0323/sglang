@@ -255,7 +255,7 @@ def derive_parallel_sample_bootstrap_room(base_room: int, sample_index: int) -> 
     x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & _MASK64
     x = (x ^ (x >> 31)) & _MASK64
     derived = (x & _UPPER_ROOM_MASK) | (base_room & _DP_ALIGN_MASK)
-    if derived == base_room:
+    if derived == base_room or derived == 0:
         derived ^= 1 << _DP_ALIGN_BITS
     return derived
 

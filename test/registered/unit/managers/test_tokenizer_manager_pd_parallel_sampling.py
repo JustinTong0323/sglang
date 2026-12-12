@@ -13,8 +13,12 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.base.conn import KVPoll  # noqa: E402
-from sglang.srt.disaggregation.common.conn import CommonKVManager  # noqa: E402
+from sglang.srt.disaggregation.common.conn import (  # noqa: E402
+    CommonKVManager,
+    CommonKVSender,
+)
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
+from sglang.srt.disaggregation.utils import _apply_metadata_gate  # noqa: E402
 from sglang.srt.managers.io_struct import (  # noqa: E402
     GenerateReqInput,
     derive_parallel_sample_bootstrap_room,
@@ -140,6 +144,48 @@ class TestParallelSamplingUnderPD(CustomTestCase):
                 ),
                 num_dp_ranks=3,
             )
+
+        # Hostless one-token prefill answers locally (no peer transfer), so
+        # room modulus mismatch against routed_dp_rank must not be rejected.
+        with self.assertRaises(_PastTheGuard):
+            _submit(
+                _make_tm(DisaggregationMode.PREFILL, num_dp_ranks=2),
+                GenerateReqInput(
+                    input_ids=[1, 2, 3],
+                    sampling_params={"n": 2, "max_new_tokens": 1},
+                    bootstrap_host=None,
+                    bootstrap_room=100,
+                    routed_dp_rank=1,
+                ),
+                num_dp_ranks=2,
+            )
+
+    def test_duplicate_and_zero_rooms_rejected_before_dispatch(self):
+        # Duplicate per-prompt rooms ([100, 100]) with n=2 would send four
+        # samples through two KV rooms; reject before dispatch on P and D.
+        for mode in (DisaggregationMode.PREFILL, DisaggregationMode.DECODE):
+            with self.subTest(mode=mode.value, case="duplicate"):
+                with self.assertRaisesRegex(ValueError, "Duplicate bootstrap_room"):
+                    _submit(
+                        _make_tm(mode),
+                        GenerateReqInput(
+                            input_ids=[[1, 2], [3, 4]],
+                            sampling_params={"n": 2, "max_new_tokens": 4},
+                            bootstrap_host="10.0.0.1",
+                            bootstrap_room=[100, 100],
+                        ),
+                    )
+            with self.subTest(mode=mode.value, case="zero_sentinel"):
+                with self.assertRaisesRegex(ValueError, "bootstrap_room=0"):
+                    _submit(
+                        _make_tm(mode),
+                        GenerateReqInput(
+                            input_ids=[1, 2, 3],
+                            sampling_params={"n": 2, "max_new_tokens": 4},
+                            bootstrap_host="10.0.0.1",
+                            bootstrap_room=[0],
+                        ),
+                    )
 
 
 def test_scalar_rooms_do_not_consume_adjacent_caller_ids_and_match_rust():
@@ -300,8 +346,10 @@ def test_parallel_sample_rooms_isolate_kv_handshake_status_lifecycle():
     assert p_rooms == d_rooms
     assert len(set(p_rooms)) == 2
 
-    # Exercise CommonKVManager room state transitions: completing and clearing
-    # sample 0's room must leave sample 1's handshake state intact.
+    # Exercise real CommonKVSender bootstrap under follow_bootstrap_room (DP=2)
+    # and decode's _apply_metadata_gate across both parallel samples.
+    import torch
+
     kv_mgr = CommonKVManager.__new__(CommonKVManager)
     kv_mgr.session_lock = threading.Lock()
     kv_mgr.request_status = {}
@@ -312,22 +360,62 @@ def test_parallel_sample_rooms_isolate_kv_handshake_status_lifecycle():
     kv_mgr.failure_records = {}
     kv_mgr.pp_size = 1
     kv_mgr.deferred_bootstrap = None
+    kv_mgr.is_dummy_cp_rank = False
+    kv_mgr.attn_dp_rank = 0
+    kv_mgr.system_dp_size = 1
+    kv_mgr.sender_trace_module = None
     kv_mgr._notify_bootstrap = lambda *_args, **_kwargs: None
 
+    parallel = SimpleNamespace(
+        num_dp_ranks=2,
+        load_balance_method="follow_bootstrap_room",
+    )
+    senders = []
+    with patch(
+        "sglang.srt.disaggregation.common.conn.get_parallel", return_value=parallel
+    ):
+        for room in p_rooms:
+            sender = CommonKVSender(
+                mgr=kv_mgr,
+                bootstrap_addr="10.0.0.1:8998",
+                bootstrap_room=room,
+                req_has_disagg_prefill_dp_rank=False,
+            )
+            assert kv_mgr.check_status(room) == KVPoll.Bootstrapping
+            senders.append(sender)
+
     room0, room1 = p_rooms
-    kv_mgr.update_status(room0, KVPoll.Bootstrapping)
-    kv_mgr.update_status(room1, KVPoll.Bootstrapping)
     kv_mgr.update_status(room0, KVPoll.WaitingForInput)
     kv_mgr.update_status(room1, KVPoll.WaitingForInput)
     kv_mgr.update_status(room0, KVPoll.Success)
     assert kv_mgr.check_status(room0) == KVPoll.Success
     assert kv_mgr.check_status(room1) == KVPoll.WaitingForInput
 
+    # Decode metadata gate passes non-zero rooms without downgrading to Transferring.
+    metadata_buffers = SimpleNamespace(
+        bootstrap_room=torch.tensor([[room0], [room1]], dtype=torch.int64)
+    )
+    decode_reqs = [
+        SimpleNamespace(
+            metadata_buffer_index=0,
+            req=SimpleNamespace(bootstrap_host="10.0.0.1", kv_receiver=object()),
+        ),
+        SimpleNamespace(
+            metadata_buffer_index=1,
+            req=SimpleNamespace(bootstrap_host="10.0.0.1", kv_receiver=object()),
+        ),
+    ]
+    polls = [int(KVPoll.Success), int(KVPoll.WaitingForInput)]
+    _apply_metadata_gate(polls, decode_reqs, metadata_buffers)
+    assert polls == [int(KVPoll.Success), int(KVPoll.WaitingForInput)]
+
     # Clearing room0 on conclusion must not disturb room1.
     kv_mgr.request_status.pop(room0)
     assert kv_mgr.check_status(room1) == KVPoll.WaitingForInput
     kv_mgr.update_status(room1, KVPoll.Success)
-    assert kv_mgr.check_status(room1) == KVPoll.Success
+    polls = [int(KVPoll.Success)]
+    _apply_metadata_gate(polls, [decode_reqs[1]], metadata_buffers)
+    assert polls == [int(KVPoll.Success)]
 
 
 if __name__ == "__main__":

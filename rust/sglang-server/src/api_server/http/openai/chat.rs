@@ -281,6 +281,11 @@ async fn chat_completions(
     ) {
         return openai_error(StatusCode::BAD_REQUEST, error, false);
     }
+    if let Err(error) =
+        routing.validate_parallel_sample_rooms(choices_per_prompt, &state.server_args)
+    {
+        return openai_error(StatusCode::BAD_REQUEST, error, false);
+    }
     // Chat normalizes one prompt, so each bootstrap column has one entry.
     let bootstrap_host = &routing.bootstrap.bootstrap_hosts[0];
     let bootstrap_port = routing.bootstrap.bootstrap_ports[0];
