@@ -7,6 +7,10 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, Optional, Protocol, Un
 
 import msgspec
 
+from sglang.srt.function_call.core_types import (
+    ToolCallParseError as _CoreToolCallParseError,
+)
+
 if TYPE_CHECKING:
     from sglang.srt.entrypoints.openai.protocol import (
         ChatCompletionRequest,
@@ -26,10 +30,13 @@ NativeProtocol = Literal["responses", "messages"]
 TOOL_CALL_PARSE_ERROR_CODE = "tool_call_parse_error"
 
 
-class ToolCallParseError(ValueError):
+class ToolCallParseError(_CoreToolCallParseError):
     """Raised when natural-stop output ends with an incomplete or invalid tool call."""
 
     code: str = TOOL_CALL_PARSE_ERROR_CODE
+
+    def __init__(self, message: str, *, error_type: str = TOOL_CALL_PARSE_ERROR_CODE):
+        super().__init__(message, error_type=error_type)
 
 
 class ResponsesOutputParseResult(msgspec.Struct, frozen=True):
