@@ -130,7 +130,9 @@ class GlmLoopForConditionalGenerationNextN(Glm5NextForConditionalGenerationNextN
         """
         layout = _require_layout(config)
         physical = layout.physical_layers
-        draft_rules: dict[str, str] = {}
+        draft_rules: dict[str, str] = {
+            "lm_head": "model.shared_head.head",
+        }
         for ckpt_prefix in (
             f"model.language_model.layers.{physical}",
             f"model.layers.{physical}",

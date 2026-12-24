@@ -27,7 +27,9 @@ from sglang.srt.layers.cp.interleave import (
     InterleaveContextParallelMetadata,
     InterleaveCPStrategy,
 )
+from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
+from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
 from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, unwrap_write_loc
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -936,6 +938,132 @@ class TestLoopMxfp8Experts(CustomTestCase):
 
 
 class TestLoopMixedPrecisionSlots(CustomTestCase):
+    def test_mxfp4_vision_qkv_names_select_checkpoint_precision(self):
+        ignored = [
+            "model.visual.blocks.0.attn.qkv",
+            "model.visual.blocks.1.attn.qkv_proj",
+        ]
+        fp8 = [
+            "model.visual.blocks.2.attn.qkv",
+            "model.visual.blocks.3.attn.qkv_proj",
+        ]
+        original = Mxfp4Config(
+            ignored_layers=ignored,
+            is_checkpoint_mxfp4_serialized=True,
+            fp8_channelwise_layers=fp8,
+        )
+        expanded = expand_glm_loop_quantization(original, make_layout())
+        for block in range(4):
+            with self.subTest(block=block):
+                layer = ReplicatedLinear(
+                    32,
+                    64,
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                    quant_config=expanded,
+                    prefix=f"visual.blocks.{block}.attn.qkv_proj",
+                )
+                self.assertEqual(
+                    layer.weight.dtype,
+                    torch.bfloat16 if block < 2 else torch.float8_e4m3fn,
+                )
+        self.assertEqual(original.ignored_layers, ignored)
+        self.assertEqual(original.fp8_channelwise_layers, fp8)
+        again = expand_glm_loop_quantization(expanded, make_layout())
+        self.assertEqual(again.ignored_layers, expanded.ignored_layers)
+        self.assertEqual(again.fp8_channelwise_layers, expanded.fp8_channelwise_layers)
+
+    def test_modelopt_vision_qkv_mapping_is_idempotent(self):
+        names = [
+            "model.visual.blocks.0.attn.qkv",
+            "model.visual.blocks.1.attn.qkv_proj",
+        ]
+        original = ModelOptMixedPrecisionConfig.from_config(
+            {
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    name: {"quant_algo": "FP8_PB_WO"} for name in names
+                },
+                "ignore": [name + ".*" for name in names],
+            }
+        )
+        expanded = expand_glm_loop_quantization(original, make_layout())
+        expected = [f"visual.blocks.{block}.attn.qkv_proj" for block in range(2)]
+        self.assertEqual(list(expanded.quantized_layers), expected)
+        self.assertEqual(expanded.exclude_modules, [name + ".*" for name in expected])
+        again = expand_glm_loop_quantization(expanded, make_layout())
+        self.assertEqual(again.quantized_layers, expanded.quantized_layers)
+        self.assertEqual(again.exclude_modules, expanded.exclude_modules)
+        self.assertEqual(list(original.quantized_layers), names)
+
+    def test_mxfp4_lists_construct_weights_for_physical_and_alias_slots(self):
+        """Loop aliases and coda slots retain their physical FP8/BF16 policy."""
+        layout = make_layout()
+        loop_layer = PRELUDE
+        first_coda = PRELUDE + LOOP
+        fp8_layers = [
+            f"model.language_model.layers.{loop_layer}.self_attn.q_a_proj",
+            f"model.language_model.layers.{loop_layer}.self_attn.kv_a_proj_with_mqa",
+            f"model.language_model.layers.{first_coda}.self_attn.q_b_proj",
+            f"model.language_model.layers.{PHYSICAL}.self_attn.q_b_proj",
+        ]
+        ignored_layers = [
+            f"model.language_model.layers.{loop_layer}.self_attn.indexer.weights_proj",
+            f"model.language_model.layers.{first_coda + 1}",
+        ]
+        original = Mxfp4Config(
+            ignored_layers=ignored_layers,
+            is_checkpoint_mxfp4_serialized=True,
+            fp8_channelwise_layers=fp8_layers,
+            packed_modules_mapping=GlmLoopForConditionalGeneration.packed_modules_mapping,
+        )
+        quant_config = expand_glm_loop_quantization(original, layout)
+        cases = [
+            (
+                f"model.layers.{slot}.self_attn.fused_qkv_a_proj_with_mqa",
+                torch.float8_e4m3fn,
+            )
+            for slot in (loop_layer, loop_layer + LOOP)
+        ]
+        cases += [
+            (
+                f"model.layers.{slot}.self_attn.indexer.weights_proj",
+                torch.bfloat16,
+            )
+            for slot in (loop_layer, loop_layer + LOOP)
+        ]
+        cases += [
+            (
+                f"model.layers.{first_coda + LOOP}.self_attn.q_b_proj",
+                torch.float8_e4m3fn,
+            ),
+            (
+                f"model.layers.{first_coda + 1 + LOOP}.self_attn.q_b_proj",
+                torch.bfloat16,
+            ),
+        ]
+        for prefix, dtype in cases:
+            with self.subTest(prefix=prefix):
+                layer = ReplicatedLinear(
+                    32,
+                    64,
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                    quant_config=quant_config,
+                    prefix=prefix,
+                )
+                self.assertEqual(layer.weight.dtype, dtype)
+                self.assertEqual(tuple(layer.weight.shape), (64, 32))
+        self.assertFalse(
+            any(
+                name.startswith(f"model.layers.{layout.effective_layers}.")
+                for name in quant_config.fp8_channelwise_layers
+            )
+        )
+        self.assertEqual(original.fp8_channelwise_layers, fp8_layers)
+        self.assertEqual(original.ignored_layers, ignored_layers)
+        self.assertIsNot(quant_config, original)
+
     def test_each_slot_takes_its_physical_layers_quantization_once(self):
         """Every slot quantizes and is excluded like its physical layer, whether the
         ModelOpt per-layer map comes from config.json or hf_quant_config.json;
@@ -1521,6 +1649,31 @@ class TestLoopWindowSlots(CustomTestCase):
 
 
 class TestLoopDraftWeights(CustomTestCase):
+    def test_draft_mapper_keeps_the_checkpoint_head_exclusion(self):
+        config = make_config()
+        physical = make_layout().physical_layers
+        mapper = GlmLoopForConditionalGenerationNextN.get_hf_to_sglang_mapper(config)
+        checkpoint = [
+            "lm_head",
+            "lm_head.weight",
+            f"model.language_model.layers.{physical}.self_attn.q_a_proj",
+            f"model.layers.{physical}.eh_proj",
+            "model.shared_head.head",
+            "model.shared_head.head.weight",
+        ]
+        expected = [
+            "model.shared_head.head",
+            "model.shared_head.head.weight",
+            "model.decoder.self_attn.q_a_proj",
+            "model.eh_proj",
+            "model.shared_head.head",
+            "model.shared_head.head.weight",
+        ]
+        self.assertEqual(mapper.apply_list(checkpoint), expected)
+        self.assertEqual(mapper.apply_list(expected), expected)
+        target = Glm5NextForConditionalGeneration.hf_to_sglang_mapper
+        self.assertEqual(target.apply_list(["lm_head"]), ["lm_head"])
+
     def test_draft_loader_fuses_the_query_and_kv_down_projections(self):
         """The draft's fused q_a/kv_a projection is filled only when the shared
         GLM-5-Next loader runs with that fusion on. Without it the projection
