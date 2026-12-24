@@ -307,6 +307,11 @@ class GlmLoopTextConfig(PretrainedConfig):
         # ModelConfig derives the quant config straight from this object.
         expand_glm_loop_config(self)
 
+    @property
+    def full_attention_layer_ids(self):
+        # Every LoopLM slot runs indexed attention, including later cycles.
+        return list(range(self.num_hidden_layers))
+
     def _validate_physical_layout(self) -> None:
         """Reject a checkpoint layout the expanded-slot runtime cannot serve."""
         prelude, loop, cycles, coda = (getattr(self, f) for f in _LOOP_LAYOUT_FIELDS)

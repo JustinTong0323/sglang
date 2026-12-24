@@ -69,6 +69,19 @@ def make_text_config(**overrides):
     return GlmLoopTextConfig(**text_config_kwargs(**overrides))
 
 
+@pytest.mark.parametrize("cycles", [1, 2, 3])
+def test_full_attention_ids_cover_runtime_slots_after_roundtrip(cycles):
+    """The parent model can enumerate every indexed slot, including loop aliases."""
+    config = make_text_config(loop_cycles=cycles)
+    expected = list(range(PRELUDE + cycles * LOOP + CODA))
+    assert config.full_attention_layer_ids == expected
+    assert [config.layer_types[i] for i in config.full_attention_layer_ids] == [
+        "indexed_attention"
+    ] * len(expected)
+    restored = GlmLoopTextConfig(**config.to_dict())
+    assert restored.full_attention_layer_ids == expected
+
+
 def test_vision_config_without_swiglu_limit_round_trips():
     """Omitting the vision clamp must load and serialize as an unclamped tower."""
     config = GlmLoopConfig(text_config=text_config_kwargs(), vision_config={})
