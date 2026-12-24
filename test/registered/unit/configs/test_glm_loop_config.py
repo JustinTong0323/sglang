@@ -233,29 +233,41 @@ class TestGlmLoopLayout(CustomTestCase):
         self.assertEqual(config.num_hidden_layers, PRELUDE + CYCLES * LOOP + CODA)
 
     def test_quantization_exclusions_follow_the_slots(self):
-        """A physical loop layer's exclusion must cover each of its aliases."""
-        config = make_text_config(
-            quantization_config={
-                "quant_method": "fp8",
-                "weight_block_size": [128, 128],
-                "activation_scheme": "dynamic",
-                "modules_to_not_convert": [
-                    "model.language_model.layers.3.mlp.gate",
-                    "model.language_model.layers.7.self_attn.q_a_layernorm",
-                    "model.visual.blocks.0.attn.qkv",
-                    "visual",
-                ],
-            }
-        )
-        excluded = config.quantization_config["modules_to_not_convert"]
-        # Physical 3 is the first loop layer: slots 3 and 7 share its weights.
-        self.assertIn("model.layers.3.mlp.gate", excluded)
-        self.assertIn("model.layers.7.mlp.gate", excluded)
-        # Physical 7 is the first coda layer, which shifts by (K-1) * L.
-        self.assertIn("model.layers.11.self_attn.q_a_layernorm", excluded)
-        self.assertNotIn("model.layers.7.self_attn.q_a_layernorm", excluded)
-        self.assertIn("visual.blocks.0.attn.qkv", excluded)
-        self.assertIn("visual", excluded)
+        """A physical loop layer's exclusion must cover each of its aliases, in
+        every per-layer precision list (Quark names it `exclude`, mixed MXFP4
+        `fp8_channelwise_layers`), and the MTP layer's must reach no target slot.
+        """
+        for field in ("modules_to_not_convert", "exclude", "fp8_channelwise_layers"):
+            with self.subTest(field=field):
+                config = make_text_config(
+                    quantization_config={
+                        "quant_method": "fp8",
+                        "weight_block_size": [128, 128],
+                        "activation_scheme": "dynamic",
+                        field: [
+                            "model.language_model.layers.3.mlp.gate",
+                            "model.language_model.layers.7.self_attn.q_a_layernorm",
+                            f"model.language_model.layers.{PHYSICAL}.mlp.gate",
+                            "model.visual.blocks.0.attn.qkv",
+                            "visual",
+                            r"re:.*\.eh_proj$",
+                        ],
+                    }
+                )
+                excluded = config.quantization_config[field]
+                # Physical 3 is the first loop layer: slots 3 and 7 share its weights.
+                self.assertIn("model.layers.3.mlp.gate", excluded)
+                self.assertIn("model.layers.7.mlp.gate", excluded)
+                # Physical 7 is the first coda layer, which shifts by (K-1) * L.
+                self.assertIn("model.layers.11.self_attn.q_a_layernorm", excluded)
+                self.assertNotIn("model.layers.7.self_attn.q_a_layernorm", excluded)
+                # The MTP layer shifts with the coda, past the last target slot;
+                # its physical id is a later-cycle slot.
+                self.assertIn(f"model.layers.{EFFECTIVE}.mlp.gate", excluded)
+                self.assertNotIn(f"model.layers.{PHYSICAL}.mlp.gate", excluded)
+                self.assertIn("visual.blocks.0.attn.qkv", excluded)
+                self.assertIn("visual", excluded)
+                self.assertIn(r"re:.*\.eh_proj$", excluded)
 
 
 class TestGlmLoopHybridSwaLayout(CustomTestCase):

@@ -126,7 +126,8 @@ class GlmLoopForConditionalGenerationNextN(Glm5NextForConditionalGenerationNextN
         This maps the quantization config's exclusion entries, which name
         checkpoint modules. Weight tensors take the arithmetic remap in
         ``load_weights`` instead, because the loader's nextn branch keys on
-        the expanded ``num_hidden_layers``.
+        the expanded ``num_hidden_layers``. Exclusion lists that the config
+        expands to effective slots name the MTP layer by that expanded id too.
         """
         layout = _require_layout(config)
         physical = layout.physical_layers
@@ -134,6 +135,7 @@ class GlmLoopForConditionalGenerationNextN(Glm5NextForConditionalGenerationNextN
         for ckpt_prefix in (
             f"model.language_model.layers.{physical}",
             f"model.layers.{physical}",
+            f"model.layers.{layout.effective_layers}",
         ):
             # eh_proj/enorm/hnorm sit beside the block under `model`.
             draft_rules[f"{ckpt_prefix}.eh_proj"] = "model.eh_proj"

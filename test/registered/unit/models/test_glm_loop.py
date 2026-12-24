@@ -28,6 +28,7 @@ from sglang.srt.layers.cp.interleave import (
     InterleaveCPStrategy,
 )
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
+from sglang.srt.layers.quantization.quark.quark import QuarkConfig
 from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, unwrap_write_loc
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -1009,6 +1010,68 @@ class TestLoopMixedPrecisionSlots(CustomTestCase):
                     ],
                     [PRELUDE + 2, PRELUDE + 2 + LOOP, first_coda + 1 + LOOP],
                 )
+
+    def test_quark_exclusions_follow_the_slots_and_reach_the_draft(self):
+        """A Quark export names its BF16 modules by physical checkpoint layer.
+        Every slot must keep its physical layer's precision, or the later-cycle
+        alias holds a weight scale its cycle-0 layer lacks and loading fails.
+        The MTP layer's entries reach the draft and no target slot."""
+        layout = make_layout()
+        loop_layer, first_coda = PRELUDE + 1, PRELUDE + LOOP
+        mxfp4 = {"dtype": "fp4", "qscheme": "per_group", "group_size": 32}
+        config = make_config(
+            quantization_config={
+                "quant_method": "quark",
+                "export": {"kv_cache_group": [], "pack_method": "reorder"},
+                "global_quant_config": {
+                    "weight": {**mxfp4, "is_dynamic": False, "scale_format": "e8m0"},
+                    "input_tensors": {
+                        **mxfp4,
+                        "is_dynamic": True,
+                        "scale_format": "e8m0",
+                    },
+                    "output_tensors": None,
+                    "bias": None,
+                },
+                "layer_quant_config": {},
+                "layer_type_quant_config": {},
+                "exclude": [
+                    f"model.language_model.layers.{p}.mlp.shared_experts.{proj}"
+                    for p in (loop_layer, first_coda, PHYSICAL)
+                    for proj in ("gate_proj", "up_proj", "down_proj")
+                ],
+            }
+        )
+
+        def quark(mapper):
+            quant_config = QuarkConfig.from_config(
+                {
+                    **copy.deepcopy(config.quantization_config),
+                    "packed_modules_mapping": dict(
+                        GlmLoopForConditionalGeneration.packed_modules_mapping
+                    ),
+                }
+            )
+            quant_config.apply_weight_name_mapper(mapper)
+            return quant_config
+
+        target = quark(GlmLoopForConditionalGeneration.hf_to_sglang_mapper)
+        self.assertEqual(
+            [
+                slot
+                for slot in range(layout.effective_layers)
+                if target.is_linear_unquantized(
+                    f"model.layers.{slot}.mlp.shared_experts.gate_up_proj"
+                )
+            ],
+            [loop_layer, loop_layer + LOOP, first_coda + LOOP],
+        )
+        draft = quark(
+            GlmLoopForConditionalGenerationNextN.get_hf_to_sglang_mapper(config)
+        )
+        self.assertTrue(
+            draft.is_linear_unquantized("model.decoder.mlp.shared_experts.gate_up_proj")
+        )
 
 
 class TestLoopPrefillGraphInputs(CustomTestCase):

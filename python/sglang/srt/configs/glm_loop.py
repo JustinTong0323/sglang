@@ -678,14 +678,22 @@ def _expand_quantization_exclusions(quant_config: dict, layout: GlmLoopLayout) -
 
     Exclusion entries name physical checkpoint modules; the modules that get
     built are effective slots under SGLang's own prefixes. A physical loop
-    layer's exclusion applies to each of its aliases.
+    layer's exclusion applies to each of its aliases. Quark spells its list
+    ``exclude``; a mixed MXFP4 checkpoint names its FP8 layers in
+    ``fp8_channelwise_layers``, which follow the slots the same way.
     """
     if quant_config.get("quantized_layers"):
         # A ModelOpt per-layer map may also arrive from hf_quant_config.json, which
         # bypasses this config; expand_glm_loop_quantization expands both, once.
         return quant_config
     quant_config = copy.deepcopy(quant_config)
-    for field in ("ignored_layers", "modules_to_not_convert", "ignore"):
+    for field in (
+        "ignored_layers",
+        "modules_to_not_convert",
+        "ignore",
+        "exclude",
+        "fp8_channelwise_layers",
+    ):
         names = quant_config.get(field)
         if not names:
             continue
@@ -707,8 +715,9 @@ def _expand_exclusion_name(name: str, layout: GlmLoopLayout) -> List[str]:
     physical, suffix = int(match.group(1)), match.group(2)
     tail = f".{suffix}" if suffix else ""
     if physical >= layout.physical_layers:
-        # The MTP/NextN head keeps its physical id; the draft is not expanded.
-        return [name]
+        # The MTP/NextN head shifts with the coda, past the last target slot,
+        # where its weights load. Its physical id is a later-cycle target slot.
+        return [f"model.layers.{physical + layout.coda_shift}{tail}"]
     return [
         f"model.layers.{slot}{tail}"
         for slot, source in enumerate(layout.effective_to_physical)
