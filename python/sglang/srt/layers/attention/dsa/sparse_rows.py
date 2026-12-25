@@ -39,6 +39,13 @@ class SparseRowCache:
     """
 
     def __init__(self, per_layer_kv: torch.Tensor, *, page_size: int):
+        if (
+            per_layer_kv.dtype == torch.float8_e4m3fn
+            and per_layer_kv.device.type == "cuda"
+            and torch.cuda.get_device_capability(per_layer_kv.device)[0] == 12
+        ):
+            # SM120 sparse MLA (FlashInfer v32/GLM) takes the packed KV rows as uint8.
+            per_layer_kv = per_layer_kv.view(torch.uint8)
         assert per_layer_kv.dim() in (2, 3, 4) and per_layer_kv.stride(-1) == 1, (
             "a sparse-MLA KV cache is [slots, (1,) row] or "
             "[pages, page_size, 1, row] of contiguous rows; got "

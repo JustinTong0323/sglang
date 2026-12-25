@@ -4971,7 +4971,18 @@ def calculate_mla_kv_cache_dim(
         ) or uses_raw_fp8_dsa_kv_layout(get_exec().kernel.dsa_decode_backend)
 
     if uses_raw_fp8_kv_layout:
-        return kv_cache_dim
+        # SM120 GLM LoopLM: the FlashInfer SM120 sparse-MLA kernel reads the
+        # scaled fp8_ds_mla rows (656 B), not the raw 576 B layout.
+        _sm12_glm_loop = False
+        if kv_cache_dtype == torch.float8_e4m3fn and torch.cuda.is_available():
+            from sglang.srt.configs.glm_loop import is_glm_loop_config
+
+            _sm12_glm_loop = (
+                is_glm_loop_config(model_config.hf_config)
+                and torch.cuda.get_device_capability()[0] == 12
+            )
+        if not _sm12_glm_loop:
+            return kv_cache_dim
 
     # On HIP, TileLang and AITER DSA kernels consume the raw MLA KV layout:
     # nope(512 fp8) + rope(64 fp8), without extra per-block scales.

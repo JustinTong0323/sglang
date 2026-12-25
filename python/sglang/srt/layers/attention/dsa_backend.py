@@ -5922,7 +5922,10 @@ class DeepseekSparseAttnBackend(
             if k is not None:
                 k, k_rope = k.squeeze(1), k_rope.squeeze(1)
             merge_query = False
-        elif self.kv_cache_dtype == torch.float8_e4m3fn:
+        elif (
+            self.kv_cache_dtype == torch.float8_e4m3fn
+            and self.device_sm_major != 12
+        ):
             # For FP8 path, we quantize the query and rope parts and merge them into a single tensor
             # Note: rope application in deepseek_v2.py:forward_absorb_prepare is skipped for FP8 decode path of this trtllm_mla backend
             assert k_rope is not None, "For FP8 path k_rope should not be None."
@@ -6222,6 +6225,7 @@ class DeepseekSparseAttnBackend(
             )
             return _restore_live_rows(out, row_plan)
 
+        _sm120_sparse = _is_cuda and self.device_sm_major == 12
         attention_kwargs = dict(
             kv_cache=kv,
             workspace_buffer=self.workspace_buffer,
@@ -6231,10 +6235,12 @@ class DeepseekSparseAttnBackend(
             max_seq_len=metadata.max_seq_len_k,
             sparse_mla_top_k=sparse_mla_top_k,
             bmm1_scale=bmm1_scale,
-            backend="trtllm-gen",
+            backend=("sparse" if _sm120_sparse else "trtllm-gen"),
             skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
-            sparse_mla_top_k_lens=sparse_mla_top_k_lens,
-            multi_ctas_kv_counter_buffer=multi_ctas_kv_counter_buffer,
+            sparse_mla_top_k_lens=(None if _sm120_sparse else sparse_mla_top_k_lens),
+            multi_ctas_kv_counter_buffer=(
+                None if _sm120_sparse else multi_ctas_kv_counter_buffer
+            ),
         )
 
         attn_output = None
@@ -7140,3 +7146,43 @@ class DeepseekSparseAttnMultiStepBackend:
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
         for i in range(self.speculative_num_steps - 1):
             self.attn_backends[i].init_forward_metadata_in_graph(forward_batch)
+
+
+# SM120 sparse-MLA uses FlashInfer's calibrated decode-profile table. For a
+# 5-row EAGLE verify batch the default profile selects cpb=2, which changes
+# the reduction order relative to single-row decode and breaks greedy agreement
+# with non-speculative decoding. Pin cpb=1 for 5-row verify batches.
+def _pin_sm120_sparse_mla_verify_cpb() -> None:
+    try:
+        from dataclasses import replace
+
+        from flashinfer.mla._sparse_mla_sm120 import _policy
+    except Exception:
+        return
+    if getattr(_policy, "_sglang_verify_cpb_pinned", False):
+        return
+    _policy._sglang_verify_cpb_pinned = True
+
+    orig_resolve_cpb = _policy._resolve_cpb
+
+    def resolve_cpb(device, family, num_tokens, num_heads, topk, extra_topk):
+        if num_tokens == 5:
+            return 1
+        return orig_resolve_cpb(
+            device, family, num_tokens, num_heads, topk, extra_topk
+        )
+
+    _policy._resolve_cpb = resolve_cpb
+
+    orig_profile_selection = _policy.profile_selection
+
+    def profile_selection(metadata, device, precision):
+        selected = orig_profile_selection(metadata, device, precision)
+        if selected is not None and getattr(metadata, "tokens", None) == 5:
+            selected = replace(selected, cpb=1)
+        return selected
+
+    _policy.profile_selection = profile_selection
+
+
+_pin_sm120_sparse_mla_verify_cpb()

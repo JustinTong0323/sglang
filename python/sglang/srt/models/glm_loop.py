@@ -575,6 +575,11 @@ class GlmLoopSharedSlots:
                 # Copy the registration dicts, not the module: layer ids,
                 # streams and KV cache layer ids stay independent.
                 dst._parameters = src._parameters.copy()
+                # A plain attribute left in dst.__dict__ (e.g. the None placeholder
+                # create_weights sets for *_blockscale_swizzled) shadows the
+                # Parameter just copied into _parameters; drop it.
+                for _k in [k for k in vars(dst) if k in dst._parameters]:
+                    del vars(dst)[_k]
                 if getattr(src, "quant_method", None) is None:
                     continue
                 if type(src.quant_method) is not type(dst.quant_method):
@@ -582,6 +587,8 @@ class GlmLoopSharedSlots:
                         f"GLM LoopLM quantization differs across aliases at {name}"
                     )
                 dst._buffers = src._buffers.copy()
+                for _k in [k for k in vars(dst) if k in dst._buffers]:
+                    del vars(dst)[_k]
                 dst._non_persistent_buffers_set = src._non_persistent_buffers_set.copy()
                 module_state, method_state = self._source_states[id(src)]
                 _mirror_changed_attributes(dst, src, module_state)
