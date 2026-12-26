@@ -418,11 +418,7 @@ class DecodePreallocator:
 
     @property
     def prices_windows(self) -> bool:
-        return (
-            self.bind_window_tails
-            or bool(self.allocator.window_pool_names())
-            or windows_share_owner_memory(self.allocator)
-        )
+        return self.bind_window_tails or windows_share_owner_memory(self.allocator)
 
     @property
     def price_after_lock(self) -> bool:
@@ -493,6 +489,14 @@ class DecodePreallocator:
         reserved_tokens: int,
         prebuilt_n: int,
     ) -> Tuple[int, int]:
+        if not self.bind_window_tails:
+            return (
+                min(reserved_tokens, max(0, n_active * per_req_peak - used)),
+                min(
+                    self.reserve * prebuilt_n,
+                    max(0, prebuilt_n * per_req_peak - used),
+                ),
+            )
         # A request stops growing its window once it reaches its
         # retirement-bounded decode peak (`decode_window_cap`). A finite window
         # reserves that growth outright, independently of the full-KV
@@ -519,6 +523,9 @@ class DecodePreallocator:
         names = allocator.window_pool_names()
         if is_swa_req_ring(allocator):
             return dict.fromkeys(names, allocator._swa_ring_cost)
+        if not self.bind_window_tails:
+            held = len(req.origin_input_ids) + len(req.output_ids)
+            return dict.fromkeys(names, held)
         page_size = allocator.page_size
         if req.kv.kv_allocated_len > 0:
             # Count only live, request-owned window rows; rows already retired
@@ -528,9 +535,6 @@ class DecodePreallocator:
                 name: max(0, kv_private_window_tokens(req.kv, page_size, name))
                 for name in names
             }
-        if not self.bind_window_tails:
-            held = len(req.origin_input_ids) + len(req.output_ids)
-            return dict.fromkeys(names, held)
         decode_bounds = bounds if bounds is not None else self._window_decode_bounds()
         req_reprefill = self._window_reprefill_tail_tokens(req)
         return {
@@ -596,6 +600,13 @@ class DecodePreallocator:
         names = allocator.window_pool_names()
         if load.credit is None or load.credit.windows is None or not load.running:
             return dict.fromkeys(names, load.single)
+        if not self.bind_window_tails:
+            largest = {}
+            for r in load.running:
+                growth = min(r.sampling_params.max_new_tokens, clip)
+                for name, tail in self.window_tails(len(r.origin_input_ids)).items():
+                    largest[name] = max(largest.get(name, tail + growth), tail + growth)
+            return {name: largest[name] - load.credit.windows[name] for name in names}
         bounds = self._window_decode_bounds()
         largest = {}
         for r in load.running:
@@ -642,10 +653,20 @@ class DecodePreallocator:
         if used_windows:
             if load.single_windows is None:
                 load.single_windows = self._single_windows(load, clip)
-            bounds = self._window_decode_bounds()
+            bounds = self._window_decode_bounds() if self.bind_window_tails else None
+            retained = (
+                bounds.retained
+                if bounds is not None
+                else self.storage().retained_window_lengths()
+            )
             for name, used in used_windows.items():
+                per_req = (
+                    self._window_per_req_peak_tokens(name, bounds=bounds)
+                    if bounds is not None
+                    else (retained.get(name) or 0)
+                )
                 reserved, prebuilt = self._window_decode_reservations(
-                    self._window_per_req_peak_tokens(name, bounds=bounds),
+                    per_req,
                     used,
                     n_active,
                     active,
@@ -801,7 +822,7 @@ class DecodePreallocator:
         full, _ = self.required(req)
         windows = (
             self._window_admission_tokens(req, None, clip=clip)
-            if self.prices_windows and self.bind_window_tails
+            if self.bind_window_tails
             else None
         )
         return self._admit_restore(req, full, budget, window_tokens=windows)
