@@ -291,7 +291,11 @@ def validate_glm_loop_server_args(server_args: ServerArgs, hf_config) -> None:
         )
     two_bank_backends = ("flashmla_sparse", "trtllm", "prims_ts")
     for flag, backend, allowed in (
-        ("--dsa-prefill-backend", cfg.dsa_prefill_backend, two_bank_backends),
+        (
+            "--dsa-prefill-backend",
+            cfg.dsa_prefill_backend,
+            (*two_bank_backends, "flashmla_sparse_q8"),
+        ),
         (
             "--dsa-decode-backend",
             cfg.dsa_decode_backend,
@@ -303,7 +307,8 @@ def validate_glm_loop_server_args(server_args: ServerArgs, hf_config) -> None:
                 flag,
                 backend,
                 "a later cycle merges two sparse banks, which is implemented "
-                "for flashmla_sparse, trtllm and prims_ts, and for flashmla_kv "
+                "for flashmla_sparse, flashmla_sparse_q8 prefill, trtllm and "
+                "prims_ts, and for flashmla_kv "
                 "at decode",
             )
     backends = {cfg.dsa_prefill_backend, cfg.dsa_decode_backend}
@@ -312,7 +317,7 @@ def validate_glm_loop_server_args(server_args: ServerArgs, hf_config) -> None:
     # flashmla_kv decodes the tile-scaled rows a flashmla_sparse prefill stores.
     fp8_packed = (
         fp8
-        and cfg.dsa_prefill_backend == "flashmla_sparse"
+        and cfg.dsa_prefill_backend in ("flashmla_sparse", "flashmla_sparse_q8")
         and cfg.dsa_decode_backend in ("flashmla_sparse", "flashmla_kv")
     )
     if cfg.kv_cache_dtype not in ("bf16", "bfloat16") and not (
