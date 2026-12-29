@@ -14,6 +14,7 @@
 
 import logging
 
+from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
@@ -25,6 +26,40 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
     # The target's load_weights reads this and a draft never skips weights on it.
     builds_visual = True
     supports_pd_decode_metadata_only_mm_inputs = True
+
+    @classmethod
+    def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
+        """The target's gate, plus the draft layer itself: its experts must be
+        quantized like the target's."""
+        reason = Glm5NextForConditionalGeneration.shared_experts_fusion_disable_reason(
+            hf_config, quant_config
+        )
+        if reason:
+            return reason
+        text_config = getattr(hf_config, "text_config", hf_config)
+        n = text_config.num_hidden_layers
+        raw = getattr(hf_config, "quantization_config", None) or {}
+        if hasattr(raw, "to_dict"):
+            raw = raw.to_dict()
+        ignored = raw.get("ignore", []) if isinstance(raw, dict) else []
+        if f"model.layers.{n}.*" in ignored:
+            return "The NextN layer is unquantized while the target's experts are not."
+        if quant_config is not None:
+            ignored_layers = getattr(quant_config, "ignored_layers", [])
+            packed_mapping = getattr(quant_config, "packed_modules_mapping", {})
+            for module in ("experts", "shared_experts"):
+                if is_layer_skipped(
+                    f"model.layers.{n}.mlp.{module}", ignored_layers, packed_mapping
+                ):
+                    return "The NextN layer's routed and shared experts use different layouts."
+        return None
+
+    @classmethod
+    def num_fusable_shared_experts(cls, hf_config) -> int:
+        return (
+            getattr(getattr(hf_config, "text_config", hf_config), "n_shared_experts", 0)
+            or 0
+        )
 
     def prepare_cp_inputs(self, forward_batch, **kwargs):
         # The worker has rotated the target's multimodal embeddings per request.

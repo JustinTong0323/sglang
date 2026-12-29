@@ -42,7 +42,7 @@ def _quant_info(**overrides):
 def _install_fake_aiter(monkeypatch, fused_moe):
     fake_aiter = ModuleType("aiter")
     fake_aiter.__path__ = []
-    fake_aiter.ActivationType = SimpleNamespace(Silu="Silu")
+    fake_aiter.ActivationType = SimpleNamespace(Silu="Silu", Swiglu="Swiglu")
     fake_aiter.QuantType = SimpleNamespace(per_1x32="per_1x32")
     fake_aiter.dtypes = SimpleNamespace(fp8=torch.float8_e4m3fn)
 
@@ -63,6 +63,52 @@ def _install_fake_aiter(monkeypatch, fused_moe):
     monkeypatch.setitem(sys.modules, "aiter.ops", fake_ops)
     monkeypatch.setitem(sys.modules, "aiter.ops.flydsl", fake_flydsl)
     monkeypatch.setitem(sys.modules, "aiter.ops.flydsl.moe_common", fake_moe_common)
+
+
+def test_aiter_mxfp8_activation(monkeypatch):
+    _install_fake_aiter(monkeypatch, None)
+    activation = aiter_runner.aiter_mxfp8_activation
+    assert activation(MoeRunnerConfig()) == "Silu"
+    assert activation(MoeRunnerConfig(gemm1_alpha=1.702)) == "Swiglu"
+    for config in (
+        MoeRunnerConfig(gemm1_alpha=0.5),
+        MoeRunnerConfig(is_gated=False),
+        MoeRunnerConfig(activation="gelu"),
+        MoeRunnerConfig(swiglu_limit=7.0),
+    ):
+        with pytest.raises(NotImplementedError):
+            activation(config)
+
+
+@pytest.mark.parametrize("use_aiter", [False, True])
+def test_mxfp8_shuffle_uses_resolved_runner(monkeypatch, use_aiter):
+    from sglang.srt.layers.moe import MoeRunnerBackend
+    from sglang.srt.layers.quantization import fp8
+
+    monkeypatch.setattr(fp8, "_is_hip", True)
+    monkeypatch.setattr(fp8, "_is_gfx95_supported", True)
+    monkeypatch.setattr(fp8, "get_moe_runner_backend", lambda: MoeRunnerBackend.AUTO)
+    backend = MoeRunnerBackend.AITER if use_aiter else MoeRunnerBackend.TRITON
+    method = SimpleNamespace(runner=SimpleNamespace(runner_backend=backend))
+    shuffle = ModuleType("aiter.ops.shuffle")
+    shuffle.shuffle_weight_a16w4 = lambda w, *args: w + 1
+    shuffle.shuffle_scale_a16w4 = lambda s, *args: s + 1
+    utility = ModuleType("aiter.utility")
+    utility.fp4_utils = SimpleNamespace(e8m0_shuffle=lambda s: s + 1)
+    monkeypatch.setitem(sys.modules, "aiter.ops.shuffle", shuffle)
+    monkeypatch.setitem(sys.modules, "aiter.utility", utility)
+    layer = SimpleNamespace(
+        w13_weight=torch.zeros(1, 64, 32),
+        w2_weight=torch.zeros(1, 32, 32),
+        w13_weight_scale_inv=torch.zeros(1, 64, 1, dtype=torch.uint8),
+        w2_weight_scale_inv=torch.zeros(1, 32, 1, dtype=torch.uint8),
+    )
+    fp8.Fp8MoEMethod._process_mxfp8_moe_weights(method, layer, quantize=False)
+    for weight in (layer.w13_weight, layer.w2_weight):
+        assert getattr(weight, "is_shuffled", False) is use_aiter
+        assert torch.all(weight == int(use_aiter))
+    for scale in (layer.w13_weight_scale_inv, layer.w2_weight_scale_inv):
+        assert torch.all(scale == int(use_aiter))
 
 
 def test_aiter_runner_forwards_no_combine_and_extra_fused_moe_kwargs(monkeypatch):

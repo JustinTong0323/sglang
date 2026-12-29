@@ -219,6 +219,66 @@ class TestGlm5NextGate(_FusionGateCase):
                 tp_size=tp_size,
             )
 
+    def test_exact_tp4_and_tp8_contract_is_admitted(self):
+        for tp_size in (4, 8):
+            with self.subTest(tp_size=tp_size):
+                self.assertIsNone(self._reason_on_gfx950(tp_size=tp_size))
+
+    def test_unvalidated_tp_and_expert_geometry_are_rejected(self):
+        self.assertIn("TP4 and TP8", self._reason_on_gfx950(tp_size=2))
+        self.assertIn(
+            "E=288/topk=8",
+            self._reason_on_gfx950(config=self._config(n_routed_experts=256)),
+        )
+        self.assertIn(
+            "E=288/topk=8",
+            self._reason_on_gfx950(config=self._config(num_experts_per_tok=4)),
+        )
+
+    def test_glm_loop_geometry_is_admitted_with_its_unclamped_activation(self):
+        loop = dict(
+            model_type="glm_loop_text",
+            hidden_size=6144,
+            n_routed_experts=256,
+            swiglu_limit=None,
+        )
+        for tp_size in (4, 8):
+            with self.subTest(tp_size=tp_size):
+                self.assertIsNone(
+                    self._reason_on_gfx950(tp_size=tp_size, config=self._config(**loop))
+                )
+        self.assertIn(
+            "SiLU G1U1",
+            self._reason_on_gfx950(
+                config=self._config(**{**loop, "swiglu_limit": 10.0})
+            ),
+        )
+
+    def test_activation_and_block_fp8_contracts_are_rejected_independently(self):
+        self.assertIn(
+            "SiLU G1U1",
+            self._reason_on_gfx950(config=self._config(swiglu_limit=None)),
+        )
+        self.assertIn(
+            "128x128 block-FP8",
+            self._reason_on_gfx950(quant=self._fp8(weight_block_size=[1, 128])),
+        )
+        self.assertIn(
+            "128x128 block-FP8",
+            self._reason_on_gfx950(
+                quant=self._fp8(get_name=lambda: "compressed-tensors")
+            ),
+        )
+
+    def test_mixed_routed_or_shared_expert_precision_is_rejected(self):
+        for suffix in ("experts", "shared_experts"):
+            with self.subTest(suffix=suffix):
+                quant = self._fp8(ignored_layers=[f"model.layers.3.mlp.{suffix}"])
+                self.assertIn(
+                    "same block-FP8 layout",
+                    self._reason_on_gfx950(quant=quant),
+                )
+
     def _quark(
         self, *, exclude=(), fp8_experts=(45,), fp8_shared=(45,), fp8_shared_down=()
     ):

@@ -251,6 +251,7 @@ _is_xpu = is_xpu()
 if _is_hip:
     from sglang.kernels.ops.attention.dsa.triton_kernel import get_valid_kv_indices
     from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
+    from sglang.srt.layers.attention.dsa import dsa_loop_hip
 
     try:
         from aiter import (  # noqa: F401
@@ -1317,6 +1318,9 @@ class DeepseekSparseAttnBackend(
         self.loop_fused_fp8_decode = envs.SGLANG_ENABLE_GLM_LOOP_FUSED_FP8_DECODE.get()
         self.loop_fused_h64_decode = envs.SGLANG_ENABLE_GLM_LOOP_FUSED_H64_DECODE.get()
         if is_glm_loop_config(hf_config):
+            if _is_hip:
+                # Grow per (stream, bank) before capture to keep replay addresses stable.
+                self.loop_bank_workspaces: Dict[Tuple[int, int], list] = {}
             if self._prims_ts is not None:
                 self._prims_ts.pad_single_bank = True
             self.loop_split_decode_workspace.reserve(
@@ -3630,6 +3634,23 @@ class DeepseekSparseAttnBackend(
                     page_table_1
                 ).to(torch.int32)
 
+        if _is_hip and layer.loop_prefix_layer_id is not None:
+            dsa_loop.check_dual_bank_supported(
+                layer=layer,
+                dsa_impl=dsa_impl,
+                fused_topk_is_ragged=(
+                    topk_transform_method == TopkTransformMethod.RAGGED
+                ),
+            )
+            return dsa_loop_hip.forward_dual_bank_triton(
+                self,
+                layer=layer,
+                forward_batch=forward_batch,
+                q_nope=q_nope,
+                q_rope=q_rope,
+                prefix_slots=page_table_1,
+                sm_scale=layer.scaling,
+            )
         if dsa_impl == "tilelang":
             if q_rope is not None:
                 # Cat-skip, as in forward_decode: q_rope=None means the caller
@@ -4090,6 +4111,16 @@ class DeepseekSparseAttnBackend(
                 page_size=1,
             )
 
+        if _is_hip and layer.loop_prefix_layer_id is not None:
+            return dsa_loop_hip.forward_dual_bank_triton(
+                self,
+                layer=layer,
+                forward_batch=forward_batch,
+                q_nope=q_nope,
+                q_rope=q_rope,
+                prefix_slots=page_table_1,
+                sm_scale=layer.scaling,
+            )
         if dsa_impl == "flashmla_sparse":
             if self._use_triton_sink_decode(q_nope, kv_cache, page_table_1, attn_sink):
                 return self._forward_triton_sink_decode(

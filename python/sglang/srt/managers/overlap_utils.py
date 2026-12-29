@@ -17,7 +17,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
-from sglang.srt.utils import is_cuda, is_hip, is_npu
+from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +73,11 @@ def decide_needs_confidence_relay() -> bool:
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
+_is_gfx95 = is_gfx95_supported()
+
+if _is_gfx95:
+    from sglang.srt.managers.overlap_utils_hip import HostSeqLensMax
+
 _is_npu = is_npu()
 
 # Token-buf consume tracking: init to -1, assert non-negative on gather,
@@ -342,6 +347,7 @@ class FutureMap:
         # Computed by decide_needs_cpu_seq_lens(); see that helper for the
         # full decision (per-backend flag + TBO / piecewise CG overrides).
         self.needs_cpu_seq_lens = needs_cpu_seq_lens
+        self.needs_dsa_seq_lens_max = False
         self.needs_confidence_relay = needs_confidence_relay
         self.req_pool_size = req_to_token_pool.req_to_token.shape[0]
         # Kept for the mixed-tail late binding (reserved-slot gather).
@@ -747,6 +753,7 @@ class FutureMap:
         # Lazy pull from new_seq_lens_buf for spec_v2 (accept_lens not known to
         # schedule). The CPU mirror is gated by needs_cpu_seq_lens; backends that
         # opt out take the GPU-only path below. A private D2H stream overlaps the copy.
+        batch.dsa_seq_lens_max = None
         draft_input = batch.spec_info
         if draft_input is None:
             return
@@ -787,6 +794,8 @@ class FutureMap:
             # skip the .cpu() D2H. Downstream takes the GPU-only path.
             batch.seq_lens_cpu = None
             batch.seq_lens_sum = None
+            if _is_gfx95 and self.needs_dsa_seq_lens_max and batch.seq_lens.numel():
+                batch.dsa_seq_lens_max = HostSeqLensMax(batch.seq_lens)
             if _DEBUG_ASSERT:
                 # Poison consumed rows: each row must be re-published/seeded
                 # before the next resolve gathers it (safe here: the forward's

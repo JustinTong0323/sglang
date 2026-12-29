@@ -33,9 +33,13 @@ class DsaGraphVariants:
 
     def select(self, forward_batch: ForwardBatch) -> str:
         seq_lens_cpu = forward_batch.seq_lens_cpu
+        host_max = getattr(forward_batch, "dsa_seq_lens_max", None)
         if seq_lens_cpu is not None and seq_lens_cpu.numel() > 0:
             # Plain decode maintains this host mirror without a D2H sync.
             batch_max_kv_len = int(seq_lens_cpu.max().item())
+        elif host_max is not None:
+            # spec v2 overlap: the exact max, read without draining the GPU
+            batch_max_kv_len = host_max.get()
         elif forward_batch.seq_lens is not None and forward_batch.seq_lens.numel() > 0:
             # Fallback: a single scalar reduction d2h (cheap, per-step).
             batch_max_kv_len = int(forward_batch.seq_lens.max().item())
@@ -80,6 +84,12 @@ def create_attention_graph_variants(hf_config) -> Optional[AttentionGraphVariant
         # KPool has no dense-skip path: both variants run the full indexer.
         # Capture it once, keeping the regular DSA dense/sparse split intact.
         if get_dsa_index_kpool(hf_config) > 1:
+            return None
+        # DP ranks would pick variants from their own batches and replay different
+        # graphs around the shared MoE collectives; the sparse one serves any length.
+        from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+
+        if is_dp_attention_enabled():
             return None
 
         index_topk = get_dsa_index_topk(hf_config)

@@ -2154,6 +2154,16 @@ class Scheduler(
             needs_confidence_relay=needs_confidence_relay,
         )
 
+        if _is_hip and not needs_cpu_seq_lens:
+            from sglang.srt.layers.attention.graph_variants import DsaGraphVariants
+
+            runner = getattr(
+                self.tp_worker.model_runner, "decode_cuda_graph_runner", None
+            )
+            self.future_map.needs_dsa_seq_lens_max = isinstance(
+                getattr(runner, "attention_graph_variants", None), DsaGraphVariants
+            )
+
         self._confidence_budget_prepare = None
         if (
             needs_confidence_relay

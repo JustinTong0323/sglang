@@ -92,6 +92,7 @@ def _default_kv_cache_dtype(cfg: Any) -> str:
 def _glm_loop_overrides(server_args: Any, hf_config: Any) -> dict:
     """Default a repeated loop onto a route its dual-bank read runs on.
 
+    ROCm defaults to Triton with a bf16 cache.
     On CUDA SM90+ (Hopper SM90 and Blackwell SM100/SM103), ``kv_cache_dtype=auto``
     defaults to ``fp8_e4m3`` when compatible with explicit backend/feature flags,
     falling back to ``bfloat16`` otherwise. With ``fp8_e4m3``, Hopper SM90 uses
@@ -130,6 +131,8 @@ def _glm_loop_overrides(server_args: Any, hf_config: Any) -> dict:
         if kv_cache_dtype == "fp8_e4m3" and not _is_hopper_sm90()
         else "flashmla_sparse"
     )
+    if get_platform().is_hip:
+        backend = "triton"
     prefill_backend = (
         "prims_ts"
         if cfg.dsa_prefill_backend is None

@@ -357,16 +357,21 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
                 start_layer=0, end_layer=1, layers=[SimpleNamespace(self_attn=attn)]
             ),
         )
-        with patch(
-            "sglang.srt.models.deepseek_common.deepseek_weight_loader._is_cuda", True
-        ):
-            DeepseekV2WeightLoaderMixin.post_load_weights(loader)
-
-        restored = torch.cat([attn.w_kc, attn.w_vc.transpose(1, 2)], dim=1)
+        module = "sglang.srt.models.deepseek_common.deepseek_weight_loader"
         expected = torch.exp2(exponent.float()).repeat_interleave(32, 1).bfloat16()
-        torch.testing.assert_close(
-            restored.reshape_as(expected), expected, rtol=0, atol=0
-        )
+        for hip in (False, True):
+            with (
+                self.subTest(hip=hip),
+                patch.multiple(
+                    module, _is_cuda=not hip, _is_hip=hip, _use_aiter_gfx95=False
+                ),
+            ):
+                attn.w_kc = attn.w_vc = None
+                DeepseekV2WeightLoaderMixin.post_load_weights(loader)
+                restored = torch.cat([attn.w_kc, attn.w_vc.transpose(1, 2)], dim=1)
+                torch.testing.assert_close(
+                    restored.reshape_as(expected), expected, rtol=0, atol=0
+                )
 
     def test_quark_weight_scale_is_not_misclassified_as_indexer_weight(self):
         fused_name = "model.layers.0.self_attn.indexer.wk_weights_proj.weight"

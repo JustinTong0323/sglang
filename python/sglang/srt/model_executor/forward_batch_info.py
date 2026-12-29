@@ -101,6 +101,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.engram_staging import StagedRows
     from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+    from sglang.srt.managers.overlap_utils_hip import HostSeqLensMax
     from sglang.srt.managers.req_types import MultimodalInputs, TokenIdRows
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import Cols, IterationIds
@@ -805,6 +806,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # opt-out); NPU attention metadata prep sizes the graph block-table
     # gather from it without a device sync.
     max_seq_len_host: Optional[int] = None
+    # Exact length for the DSA dense/sparse graph choice during spec overlap.
+    dsa_seq_lens_max: Optional[HostSeqLensMax] = None
 
     # For logits and logprobs post processing
     next_token_logits_buffer: torch.Tensor = None
@@ -1021,15 +1024,30 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         global_num_tokens_source = batch.global_num_tokens
         global_num_tokens_for_logprob_source = batch.global_num_tokens_for_logprob
         # A DP spec/prefill coordination plan already wrote this phase's counts.
-        if (
+        draft_counts = (
             is_draft_worker
             and batch.draft_global_num_tokens is not None
             and not batch.dp_spec_prefill_coordination_applied
-        ):
+        )
+        if draft_counts:
             global_num_tokens_source = batch.draft_global_num_tokens
             global_num_tokens_for_logprob_source = (
                 batch.draft_global_num_tokens_for_logprob
             )
+        if (
+            is_draft_worker
+            and batch.is_extend_in_batch
+            and not batch.dp_spec_prefill_coordination_applied
+        ):
+            # the draft extend keeps one logits row per request, whatever input
+            # logprobs the target returns; the synced round flag keeps every rank agreed
+            batch_sizes = (
+                batch.draft_global_batch_size
+                if draft_counts
+                else batch.global_batch_size
+            )
+            if batch_sizes is not None:
+                global_num_tokens_for_logprob_source = batch_sizes
 
         if global_num_tokens_source is None:
             return
@@ -1172,6 +1190,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             # Inputs aliased by reference from ScheduleBatch
             seq_lens_cpu=seq_lens_cpu,
             max_seq_len_host=getattr(batch, "max_seq_len_host", None),
+            dsa_seq_lens_max=getattr(batch, "dsa_seq_lens_max", None),
             req_pool_indices_cpu=(
                 getattr(batch, "req_pool_indices_cpu", None)
                 if batch.forward_mode.is_extend_without_speculative()
@@ -2735,6 +2754,7 @@ def build_inner_fb_view(
         out_cache_loc_dsv4=getattr(forward_batch, "out_cache_loc_dsv4", None),
         # A caller may hand in another view that does not carry this field.
         max_seq_len_host=getattr(forward_batch, "max_seq_len_host", None),
+        dsa_seq_lens_max=getattr(forward_batch, "dsa_seq_lens_max", None),
         spec_info=forward_batch.spec_info,
         ragged_verify_layout=forward_batch.ragged_verify_layout,
     )

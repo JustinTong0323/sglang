@@ -13,12 +13,13 @@ from sglang.srt.layers.layer_boundary import (
     UnreducedOutput,
     complete_owed,
 )
+from sglang.srt.layers.layer_boundary import exit as exit_ops
 from sglang.srt.layers.layer_boundary import ops as transport_ops
 from sglang.srt.layers.layer_boundary import prepare as comm_ops
 from sglang.srt.layers.layer_boundary.contracts import BatchVariant
 from sglang.srt.layers.layer_boundary.ops import keep_output
 from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
-from sglang.srt.runtime_context import get_forward
+from sglang.srt.runtime_context import get_forward, override_platform
 from sglang.test.boundary_fixtures import (
     finish_exit,
     identity_input,
@@ -380,6 +381,49 @@ class TestSelectFfnCompletion(CustomTestCase):
         self.assertEqual([c[0] for c in calls], ["all_reduce", "buffer", "scatter"])
         self.assertIs(calls[0][1], partial)
         self.assertIs(result, local)
+
+
+class TestSelectDpReduceScatter(CustomTestCase):
+    """Which combine returns an FFN output gathered over attention DP."""
+
+    def select(self, *, hip, max_len, gfx95=False):
+        batch = types.SimpleNamespace(
+            dp_padding_mode=types.SimpleNamespace(is_max_len=lambda: max_len)
+        )
+        with (
+            override_platform(is_npu=False, is_xpu=False, is_hip=hip, is_gfx95=gfx95),
+            patch_communicator("can_use_dp_reduce_scatter", return_value=True),
+        ):
+            return exit_ops.select_dp_return(
+                batch,
+                may_reduce_scatter=True,
+                may_reduce_scatterv=True,
+                reduce_scatterv=True,
+            )
+
+    def test_gfx95_takes_the_equal_chunk_reduce_scatter_for_padded_batches(self):
+        # ROCm's variable-size combine is plain RCCL; aiter's custom
+        # reduce-scatter serves the equal-padded decode batch.
+        self.assertIs(
+            self.select(hip=True, gfx95=True, max_len=True),
+            transport_ops.dp_reduce_scatter,
+        )
+
+    def test_other_rocm_devices_keep_variable_size_combine(self):
+        self.assertIs(
+            self.select(hip=True, max_len=True), transport_ops.dp_reduce_scatterv
+        )
+
+    def test_gfx95_keeps_the_variable_size_combine_for_unpadded_batches(self):
+        self.assertIs(
+            self.select(hip=True, gfx95=True, max_len=False),
+            transport_ops.dp_reduce_scatterv,
+        )
+
+    def test_cuda_keeps_the_variable_size_combine(self):
+        self.assertIs(
+            self.select(hip=False, max_len=True), transport_ops.dp_reduce_scatterv
+        )
 
 
 if __name__ == "__main__":

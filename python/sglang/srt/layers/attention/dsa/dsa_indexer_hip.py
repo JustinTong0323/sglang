@@ -13,8 +13,10 @@ from sglang.kernels.ops.attention.dsa import (
     aiter_paged_mqa_logits_verify,
 )
 from sglang.kernels.ops.attention.fla.layernorm_gated import rms_norm_gated
+from sglang.kernels.ops.attention.rotary_triton import triton_mrope_fused_into
 from sglang.srt.layers.dcp.layout import get_dcp_lens
 from sglang.srt.layers.layernorm import LayerNorm
+from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
 from sglang.srt.utils import is_gfx95_supported, print_info_once
 
 logger = logging.getLogger(__name__)
@@ -860,3 +862,50 @@ class Fp32LayerNormHip(LayerNorm):
                 is_rms_norm=False,
             )
         return super().forward_hip(x)
+
+
+def try_mrope_inplace(
+    rope,
+    positions: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor,
+) -> bool:
+    """Rotate ``[tokens, heads, head_size]`` q and ``[tokens, (1,) head_size]`` k
+    in place, strided views (unit last stride) included, with the Triton MRoPE
+    ``forward_triton`` runs: the same arithmetic without its contiguous copies and
+    the caller's write-back. False (nothing done) where that kernel does not apply.
+    """
+    if not isinstance(rope, MRotaryEmbedding):
+        return False
+    cls = type(rope)
+    if not (
+        rope.mrope_section
+        and not rope._force_native
+        # A subclass with its own rotation keeps its own path.
+        and cls.forward_triton is MRotaryEmbedding.forward_triton
+        and cls.forward_cuda is MRotaryEmbedding.forward_cuda
+        and cls.forward_native is MRotaryEmbedding.forward_native
+        and positions.ndim == 2
+        and query.ndim == 3
+        and key.ndim in (2, 3)
+        and query.stride(-1) == key.stride(-1) == 1
+        and query.shape[0] > 0
+    ):
+        return False
+    rope._match_cos_sin_cache_dtype(query)
+    key3 = key if key.ndim == 3 else key.unsqueeze(1)
+    triton_mrope_fused_into(
+        query,
+        key3,
+        query,
+        key3,
+        rope.cos_sin_cache,
+        positions,
+        rope.mrope_section,
+        rope.rotary_dim,
+        rope.mrope_interleaved,
+        rope.mrope_interleaved_glm,
+        rope.is_neox_style,
+        rope._legacy_axis_map,
+    )
+    return True
